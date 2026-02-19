@@ -1,0 +1,11 @@
+# TODO: replace placeholders with actual GitHub usernames.
+
+/scripts/ @todo-ernar
+/control_center.py @todo-ernar
+/run_all.py @todo-ernar
+/.github/workflows/ @todo-ernar
+
+/red_agent/ @todo-damir
+
+/blue_agent/ @todo-erlan
+/blue_agent/test_patch.py @todo-erlan
