@@ -65,32 +65,7 @@ jobs:
           fi
 
           if [ "$started" = "false" ]; then
-            python - <<'PY'
-            import sqlite3
-            from pathlib import Path
-
-            db_path = Path("app/users.db")
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-
-            conn = sqlite3.connect(db_path)
-            cur = conn.cursor()
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT UNIQUE,
-                    password TEXT
-                )
-                """
-            )
-            cur.execute(
-                "INSERT OR IGNORE INTO users (username, password) VALUES (?, ?)",
-                ("admin", "secret123"),
-            )
-            conn.commit()
-            conn.close()
-            print(f"DB initialized at {db_path}")
-            PY
+            python -c 'import sqlite3; from pathlib import Path; db_path = Path("app/users.db"); db_path.parent.mkdir(parents=True, exist_ok=True); conn = sqlite3.connect(db_path); cur = conn.cursor(); cur.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE, password TEXT)"); cur.execute("INSERT OR IGNORE INTO users (username, password) VALUES (?, ?)", ("admin", "secret123")); conn.commit(); conn.close(); print(f"DB initialized at {db_path}")'
           fi
           if [ "$started" = "false" ] && [ -f app/main.py ]; then
             python app/main.py > /tmp/app_server.log 2>&1 &
