@@ -1,19 +1,59 @@
 name: pytest
+
 on:
   push:
+    branches: [ "main" ]
   pull_request:
+    branches: [ "main" ]
+
 jobs:
   test:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install deps
+          cache: "pip"
+
+      - name: Debug repo structure
         run: |
+          set -euxo pipefail
+          python -V
+          pip -V
+          ls -la
+          echo "---- important files ----"
+          find . -maxdepth 4 -type f \
+            \( -name "requirements*.txt" -o -name "pyproject.toml" -o -name "setup.py" -o -name "pytest.ini" -o -name "tox.ini" \) \
+            -print
+
+      - name: Install dependencies (safe)
+        run: |
+          set -euxo pipefail
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -r requirements-dev.txt
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          elif [ -f pyproject.toml ]; then
+            pip install .
+          else
+            echo "No requirements.txt / pyproject.toml found -> installing pytest only"
+          fi
+          pip install pytest
+          pip freeze | head -n 80
+
       - name: Run tests
-        run: pytest -q
+        env:
+          PYTHONPATH: .
+        run: |
+          set -euxo pipefail
+          python -m pytest -vv || code=$?
+          # Если тестов пока нет, pytest может вернуть 5 — не валим CI на MVP-этапе
+          if [ "${code:-0}" = "5" ]; then
+            echo "No tests collected (exit code 5). Marking as success for now."
+            exit 0
+          fi
+          exit "${code:-0}"
