@@ -41,35 +41,66 @@ jobs:
           else
             echo "No requirements.txt / pyproject.toml found -> installing pytest only"
           fi
-          pip install pytest
+          # Ensure CI can run both tests and local Flask app fallback.
+          pip install pytest requests flask
           pip freeze | head -n 80
 
       - name: Start app services
         run: |
           set -euxo pipefail
           compose_file=""
+          started="false"
           for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
             if [ -f "$f" ]; then
               compose_file="$f"
               break
             fi
           done
+
           if [ -n "$compose_file" ]; then
             docker compose -f "$compose_file" up -d
-            # Wait until HTTP starts responding (any non-000 code means service is up).
-            for i in {1..30}; do
-              code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:5000/login || true)
-              if [ "$code" != "000" ]; then
-                echo "Service is up, HTTP $code"
-                break
-              fi
-              echo "Waiting for service on :5000..."
-              sleep 2
-            done
-            curl -I http://localhost:5000/login || true
+            started="true"
           else
-            echo "No compose file found, skipping docker compose up"
+            echo "No compose file found, trying local app startup"
           fi
+
+          if [ "$started" = "false" ] && [ -f app/db_init.py ]; then
+            python app/db_init.py
+          fi
+          if [ "$started" = "false" ] && [ -f app/main.py ]; then
+            python app/main.py > /tmp/app_server.log 2>&1 &
+            echo $! > /tmp/app_server.pid
+            started="true"
+          fi
+          if [ "$started" = "false" ]; then
+            echo "No compose file and no app/main.py found. Cannot start service."
+            exit 1
+          fi
+
+          # Wait until HTTP starts responding (any non-000 code means service is up).
+          code="000"
+          for i in {1..30}; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:5000/login || true)
+            if [ "$code" != "000" ]; then
+              echo "Service is up, HTTP $code"
+              break
+            fi
+            echo "Waiting for service on :5000..."
+            sleep 2
+          done
+          if [ "$code" = "000" ]; then
+            echo "Service did not start on :5000"
+            if [ -f /tmp/app_server.log ]; then
+              echo "---- app_server.log ----"
+              tail -n 200 /tmp/app_server.log || true
+            fi
+            if [ -n "$compose_file" ]; then
+              echo "---- docker compose logs ----"
+              docker compose -f "$compose_file" logs --no-color || true
+            fi
+            exit 1
+          fi
+          curl -I http://localhost:5000/login || true
 
       - name: Run tests
         env:
@@ -93,4 +124,11 @@ jobs:
             docker compose -f "$compose_file" down -v || true
           else
             docker compose down -v || true
+          fi
+          if [ -f /tmp/app_server.pid ]; then
+            kill "$(cat /tmp/app_server.pid)" || true
+          fi
+          if [ -f /tmp/app_server.log ]; then
+            echo "---- app_server.log (tail) ----"
+            tail -n 200 /tmp/app_server.log || true
           fi
