@@ -44,15 +44,53 @@ jobs:
           pip install pytest
           pip freeze | head -n 80
 
+      - name: Start app services
+        run: |
+          set -euxo pipefail
+          compose_file=""
+          for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+            if [ -f "$f" ]; then
+              compose_file="$f"
+              break
+            fi
+          done
+          if [ -n "$compose_file" ]; then
+            docker compose -f "$compose_file" up -d
+            # Wait until HTTP starts responding (any non-000 code means service is up).
+            for i in {1..30}; do
+              code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:5000/login || true)
+              if [ "$code" != "000" ]; then
+                echo "Service is up, HTTP $code"
+                break
+              fi
+              echo "Waiting for service on :5000..."
+              sleep 2
+            done
+            curl -I http://localhost:5000/login || true
+          else
+            echo "No compose file found, skipping docker compose up"
+          fi
+
       - name: Run tests
         env:
           PYTHONPATH: .
+          APP_BASE_URL: http://localhost:5000
         run: |
           set -euxo pipefail
-          python -m pytest -vv || code=$?
-          # Если тестов пока нет, pytest может вернуть 5 — не валим CI на MVP-этапе
-          if [ "${code:-0}" = "5" ]; then
-            echo "No tests collected (exit code 5). Marking as success for now."
-            exit 0
+          python -m pytest -vv
+
+      - name: Shutdown services
+        if: always()
+        run: |
+          compose_file=""
+          for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+            if [ -f "$f" ]; then
+              compose_file="$f"
+              break
+            fi
+          done
+          if [ -n "$compose_file" ]; then
+            docker compose -f "$compose_file" down -v || true
+          else
+            docker compose down -v || true
           fi
-          exit "${code:-0}"
