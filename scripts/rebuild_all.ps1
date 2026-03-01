@@ -1,5 +1,6 @@
 param(
     [switch]$SkipDocker,
+    [switch]$NoCleanup,
     [ValidateRange(1, 1000000)]
     [int]$Episodes = 50
 )
@@ -67,6 +68,7 @@ function Assert-FileExists {
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $scriptDir
 $composeStarted = $false
+$keepComposeRunning = $false
 $exitCode = 0
 
 try {
@@ -99,6 +101,9 @@ try {
     else {
         Write-Host ""
         Write-Host "SkipDocker is enabled; Episodes=$Episodes is ignored because experiments are not re-run."
+        if ($NoCleanup) {
+            Write-Host "SkipDocker is enabled; NoCleanup is not applicable because docker compose is not started."
+        }
 
         Invoke-Step -Label "Checking existing metrics artifacts" -Action {
             Assert-FileExists `
@@ -136,13 +141,23 @@ try {
     foreach ($path in $reportPaths) {
         Write-Host $path
     }
+
+    if (-not $SkipDocker -and $NoCleanup) {
+        $keepComposeRunning = $true
+        Write-Host ""
+        Write-Host "NoCleanup is enabled; docker compose will remain running."
+        Write-Host "To stop it manually later, run: docker compose down -v"
+    }
 }
 catch {
     [Console]::Error.WriteLine("Rebuild failed: " + $_.Exception.Message)
+    if (-not $SkipDocker -and $NoCleanup) {
+        [Console]::Error.WriteLine("If you need to stop containers manually, run: docker compose down -v")
+    }
     $exitCode = 1
 }
 finally {
-    if ($composeStarted) {
+    if ($composeStarted -and -not $keepComposeRunning) {
         try {
             Write-Host ""
             Write-Host "==> Stopping docker compose"

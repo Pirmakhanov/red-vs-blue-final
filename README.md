@@ -32,6 +32,7 @@ Requirements:
 - Docker Desktop
 
 One-command rebuild: `./scripts/rebuild_all.ps1`
+Keep docker running after a successful rebuild: `./scripts/rebuild_all.ps1 -NoCleanup`
 Example with custom episode count: `./scripts/rebuild_all.ps1 -Episodes 30`
 Environment check: `./scripts/check_env.ps1`
 Rebuild from existing metrics only: `./scripts/rebuild_all.ps1 -SkipDocker`
