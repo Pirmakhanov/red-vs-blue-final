@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RedVsBluePipelineReport",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "status",
+    "started_at",
+    "finished_at",
+    "step_times",
+    "outcomes",
+    "mttd_ms",
+    "mttr_ms",
+    "paths"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "type": "string",
+      "enum": ["PASS", "FAIL"]
+    },
+    "started_at": {
+      "type": "string"
+    },
+    "finished_at": {
+      "type": "string"
+    },
+    "step_times": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": ["integer", "null"],
+        "minimum": 0
+      }
+    },
+    "steps": {
+      "type": "object"
+    },
+    "outcomes": {
+      "type": "object",
+      "required": ["red_success", "blue_findings_count", "pytest_pass"],
+      "properties": {
+        "red_success": {
+          "type": ["boolean", "null"]
+        },
+        "blue_findings_count": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "pytest_pass": {
+          "type": ["boolean", "null"]
+        }
+      },
+      "additionalProperties": true
+    },
+    "mttd_ms": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "mttr_ms": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "paths": {
+      "type": "object",
+      "required": ["run_dir", "db_path", "server_log", "red_log", "blue_log", "report"],
+      "properties": {
+        "run_dir": {"type": "string"},
+        "db_path": {"type": "string"},
+        "server_log": {"type": "string"},
+        "red_log": {"type": "string"},
+        "blue_log": {"type": "string"},
+        "report": {"type": "string"}
+      },
+      "additionalProperties": true
+    },
+    "validation_error": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}
