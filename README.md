@@ -32,6 +32,8 @@ Requirements:
 - Docker Desktop
 
 One-command rebuild: `./scripts/rebuild_all.ps1`
+Environment check: `./scripts/check_env.ps1`
+Rebuild from existing metrics only: `./scripts/rebuild_all.ps1 -SkipDocker`
 
 Run the experiment series:
 ```powershell

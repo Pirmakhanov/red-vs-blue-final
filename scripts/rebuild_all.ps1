@@ -1,3 +1,7 @@
+param(
+    [switch]$SkipDocker
+)
+
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
@@ -44,6 +48,20 @@ function Invoke-Step {
     & $Action
 }
 
+function Assert-FileExists {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Message
+    )
+
+    if (-not (Test-Path $Path)) {
+        throw $Message
+    }
+}
+
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $scriptDir
 $composeStarted = $false
@@ -58,19 +76,33 @@ try {
 
     Invoke-Step -Label "Checking prerequisites" -Action {
         Assert-CommandAvailable -Name "python"
-        Assert-CommandAvailable -Name "docker"
         Invoke-ExternalCommand -FilePath "python" -Arguments @("--version")
-        Invoke-ExternalCommand -FilePath "docker" -Arguments @("--version")
-        Invoke-ExternalCommand -FilePath "docker" -Arguments @("compose", "version")
+        if (-not $SkipDocker) {
+            Assert-CommandAvailable -Name "docker"
+            Invoke-ExternalCommand -FilePath "docker" -Arguments @("--version")
+            Invoke-ExternalCommand -FilePath "docker" -Arguments @("compose", "version")
+        }
     }
 
-    Invoke-Step -Label "Starting docker compose" -Action {
-        Invoke-ExternalCommand -FilePath "docker" -Arguments @("compose", "up", "-d", "--build")
-    }
-    $composeStarted = $true
+    if (-not $SkipDocker) {
+        Invoke-Step -Label "Starting docker compose" -Action {
+            Invoke-ExternalCommand -FilePath "docker" -Arguments @("compose", "up", "-d", "--build")
+        }
+        $composeStarted = $true
 
-    Invoke-Step -Label "Running experiments" -Action {
-        Invoke-ExternalCommand -FilePath "python" -Arguments @("scripts/run_experiments.py", "--mode", "all", "--episodes", "50")
+        Invoke-Step -Label "Running experiments" -Action {
+            Invoke-ExternalCommand -FilePath "python" -Arguments @("scripts/run_experiments.py", "--mode", "all", "--episodes", "50")
+        }
+    }
+    else {
+        Invoke-Step -Label "Checking existing metrics artifacts" -Action {
+            Assert-FileExists `
+                -Path (Join-Path $repoRoot "reports/metrics_vulnerable.csv") `
+                -Message "Missing reports/metrics_vulnerable.csv. Run ./scripts/rebuild_all.ps1 without -SkipDocker on a machine with Docker."
+            Assert-FileExists `
+                -Path (Join-Path $repoRoot "reports/metrics_patched.csv") `
+                -Message "Missing reports/metrics_patched.csv. Run ./scripts/rebuild_all.ps1 without -SkipDocker on a machine with Docker."
+        }
     }
 
     Invoke-Step -Label "Summarizing metrics" -Action {
