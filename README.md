@@ -47,6 +47,13 @@ Rebuild from existing metrics only: `./scripts/rebuild_all.ps1 -SkipDocker`
 | No Docker | `./scripts/rebuild_all.ps1 -SkipDocker` | only summarize + export (requires existing CSVs) |
 | Env check | `./scripts/check_env.ps1` | prints whether Full rebuild is available |
 
+3 services healthcheck:
+```powershell
+curl http://localhost:5001/health
+curl http://localhost:5002/health
+curl http://localhost:5003/health
+```
+
 Run the experiment series:
 ```powershell
 python scripts/run_experiments.py --mode all --episodes 50

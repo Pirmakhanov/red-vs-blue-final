@@ -85,7 +85,10 @@ def test_health_endpoint(app_client):
 
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.get_json()["status"] == "ok"
+    payload = response.get_json()
+    assert payload["service"] == "site1"
+    assert payload["status"] == "ok"
+    assert payload["version"] == "1.0.0"
 
 
 def test_owner_can_read_own_order(app_client):

@@ -10,6 +10,8 @@ from flask import Flask, request
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = Path(__file__).with_name("users.db")
 DEFAULT_SERVER_LOG = BASE_DIR / "logs" / "server.jsonl"
+DEFAULT_SERVICE_NAME = "site1"
+DEFAULT_SERVICE_VERSION = "1.0.0"
 SCHEMA_VERSION = "1.0.0"
 
 
@@ -25,11 +27,26 @@ def resolve_server_log_path() -> Path:
     return Path(os.getenv("SERVER_LOG", str(DEFAULT_SERVER_LOG)))
 
 
+def resolve_service_name() -> str:
+    return os.getenv("SERVICE_NAME", DEFAULT_SERVICE_NAME)
+
+
+def resolve_service_version() -> str:
+    return os.getenv("SERVICE_VERSION", DEFAULT_SERVICE_VERSION)
+
+
 def env_flag(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None:
         return default
     return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def resolve_owner_check_enabled() -> bool:
+    vuln_mode = os.getenv("VULN_MODE")
+    if vuln_mode is not None:
+        return not env_flag("VULN_MODE", default=False)
+    return env_flag("ENFORCE_ORDER_OWNER_CHECK", True)
 
 
 def append_jsonl(path: Path, payload: dict):
@@ -81,11 +98,17 @@ def create_app() -> Flask:
     app = Flask(__name__)
     app.config["DB_PATH"] = str(resolve_db_path())
     app.config["SERVER_LOG"] = str(resolve_server_log_path())
-    app.config["ENFORCE_ORDER_OWNER_CHECK"] = env_flag("ENFORCE_ORDER_OWNER_CHECK", True)
+    app.config["SERVICE_NAME"] = resolve_service_name()
+    app.config["SERVICE_VERSION"] = resolve_service_version()
+    app.config["ENFORCE_ORDER_OWNER_CHECK"] = resolve_owner_check_enabled()
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "run_id": os.getenv("RUN_ID")}, 200
+        return {
+            "service": app.config["SERVICE_NAME"],
+            "status": "ok",
+            "version": app.config["SERVICE_VERSION"],
+        }, 200
 
     @app.post("/login")
     def login():
