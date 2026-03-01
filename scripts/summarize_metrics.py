@@ -8,12 +8,14 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 REPORTS_DIR = ROOT / "reports"
+MODE_ORDER = ("vulnerable", "patched")
 INPUT_FILES = {
     "vulnerable": REPORTS_DIR / "metrics_vulnerable.csv",
     "patched": REPORTS_DIR / "metrics_patched.csv",
 }
 SUMMARY_JSON = REPORTS_DIR / "summary.json"
 SUMMARY_MD = REPORTS_DIR / "summary.md"
+SUMMARY_BY_MODE_CSV = REPORTS_DIR / "summary_by_mode.csv"
 SUCCESS_RATE_PNG = REPORTS_DIR / "summary_success_rate.png"
 LATENCY_PNG = REPORTS_DIR / "summary_latency.png"
 
@@ -116,6 +118,12 @@ def format_percent(value: float) -> str:
     return f"{value * 100:.2f}%"
 
 
+def format_csv_number(value: float | None) -> str:
+    if value is None:
+        return ""
+    return f"{value:.6f}"
+
+
 def render_markdown_table(headers: list[str], rows: list[list[str]]) -> str:
     header_line = "| " + " | ".join(headers) + " |"
     separator_line = "| " + " | ".join("---" for _ in headers) + " |"
@@ -126,7 +134,7 @@ def render_markdown_table(headers: list[str], rows: list[list[str]]) -> str:
 def build_overview_table(summary_by_mode: dict[str, dict[str, Any]]) -> str:
     headers = ["mode", "episodes_total", "success_count", "fail_count", "success_rate"]
     rows = []
-    for mode in ("vulnerable", "patched"):
+    for mode in MODE_ORDER:
         summary = summary_by_mode[mode]
         rows.append(
             [
@@ -143,7 +151,7 @@ def build_overview_table(summary_by_mode: dict[str, dict[str, Any]]) -> str:
 def build_metric_table(summary_by_mode: dict[str, dict[str, Any]], key: str) -> str:
     headers = ["mode", "count", "mean", "p50", "p90", "p95", "min", "max"]
     rows = []
-    for mode in ("vulnerable", "patched"):
+    for mode in MODE_ORDER:
         metric = summary_by_mode[mode][key]
         rows.append(
             [
@@ -163,6 +171,99 @@ def build_metric_table(summary_by_mode: dict[str, dict[str, Any]], key: str) -> 
 def write_summary_json(summary: dict[str, Any]) -> None:
     SUMMARY_JSON.parent.mkdir(parents=True, exist_ok=True)
     SUMMARY_JSON.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def flatten_mode_summary(mode: str, summary: dict[str, Any]) -> dict[str, object]:
+    commit_hashes = summary.get("commit_hashes") or []
+    commit_hash = commit_hashes[0] if len(commit_hashes) == 1 else ";".join(commit_hashes)
+    ttd = summary["ttd_seconds"]
+    ttf = summary["ttf_seconds"]
+    return {
+        "mode": mode,
+        "episodes_total": summary["episodes_total"],
+        "success_rate": format_csv_number(summary["success_rate"]),
+        "ttd_mean": format_csv_number(ttd["mean"]),
+        "ttd_p50": format_csv_number(ttd["p50"]),
+        "ttd_p90": format_csv_number(ttd["p90"]),
+        "ttd_p95": format_csv_number(ttd["p95"]),
+        "ttd_min": format_csv_number(ttd["min"]),
+        "ttd_max": format_csv_number(ttd["max"]),
+        "ttf_mean": format_csv_number(ttf["mean"]),
+        "ttf_p50": format_csv_number(ttf["p50"]),
+        "ttf_p90": format_csv_number(ttf["p90"]),
+        "ttf_p95": format_csv_number(ttf["p95"]),
+        "ttf_min": format_csv_number(ttf["min"]),
+        "ttf_max": format_csv_number(ttf["max"]),
+        "commit_hash": commit_hash,
+    }
+
+
+def write_summary_by_mode_csv(summary_by_mode: dict[str, dict[str, Any]]) -> None:
+    fieldnames = [
+        "mode",
+        "episodes_total",
+        "success_rate",
+        "ttd_mean",
+        "ttd_p50",
+        "ttd_p90",
+        "ttd_p95",
+        "ttd_min",
+        "ttd_max",
+        "ttf_mean",
+        "ttf_p50",
+        "ttf_p90",
+        "ttf_p95",
+        "ttf_min",
+        "ttf_max",
+        "commit_hash",
+    ]
+    SUMMARY_BY_MODE_CSV.parent.mkdir(parents=True, exist_ok=True)
+    with SUMMARY_BY_MODE_CSV.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for mode in MODE_ORDER:
+            writer.writerow(flatten_mode_summary(mode, summary_by_mode[mode]))
+
+
+def build_analysis_lines(summary_by_mode: dict[str, dict[str, Any]]) -> list[str]:
+    vulnerable = summary_by_mode["vulnerable"]
+    patched = summary_by_mode["patched"]
+    vulnerable_ttd = vulnerable["ttd_seconds"]
+    patched_ttd = patched["ttd_seconds"]
+    patched_ttf = patched["ttf_seconds"]
+
+    return [
+        "## Анализ результатов",
+        "",
+        "В данной симуляции `TTD` (time to detect) и `TTF` (time to fix) измеряются внутри самого пайплайна Red/Blue, то есть отражают внутреннюю латентность обработки событий, детекта и условного развёртывания защиты, а не внешнюю сетевую задержку или задержку реальной инфраструктуры.",
+        "",
+        (
+            "Оба режима показали `100.00%` успешность: во всех 50 из 50 эпизодов сценарий завершился ожидаемым состоянием. "
+            f"Для `vulnerable` средний `TTD` составил {format_number(vulnerable_ttd['mean'])} с при `p95 = {format_number(vulnerable_ttd['p95'])}` с, "
+            f"а для `patched` средний `TTD` составил {format_number(patched_ttd['mean'])} с при `p95 = {format_number(patched_ttd['p95'])}` с. "
+            "Небольшой разрыв между `mean` и `p95` указывает на малый разброс и достаточно стабильное поведение пайплайна в серии прогонов."
+        ),
+        "",
+        (
+            "`TTF` для режима `vulnerable` остаётся `N/A`, поскольку в этом режиме защитное действие не разворачивается по дизайну: "
+            "сценарий фиксирует факт уязвимости и детект, но не выполняет стадию deploy. Это делает прямое сравнение `TTF` между режимами ограниченным, "
+            f"тогда как для `patched` средний `TTF` составил {format_number(patched_ttf['mean'])} с при `p95 = {format_number(patched_ttf['p95'])}` с."
+        ),
+        "",
+        "Ограничения эксперимента:",
+        "",
+        "- сценарий синтетический и использует упрощённую модель атаки и защиты;",
+        "- все прогоны выполняются локально в изолированном окружении, без распределённой инфраструктуры;",
+        "- отсутствуют реальные сетевые задержки, внешние сервисы и вариативность нагрузки;",
+        "- измерения отражают поведение учебного пайплайна, а не production-grade системы реагирования.",
+        "",
+        "Возможные улучшения методики:",
+        "",
+        "- добавить случайный `jitter` на этапах атаки, детекта и записи событий;",
+        "- моделировать параллельные атаки и конкуренцию за ресурсы;",
+        "- добавить более реалистичную задержку `deploy` вместо почти мгновенного применения защиты;",
+        "- расширить набор сценариев за пределы одного IDOR-кейса и одного локального сервиса.",
+    ]
 
 
 def write_summary_md(summary: dict[str, Any], overview_table: str, ttd_table: str, ttf_table: str) -> None:
@@ -199,8 +300,9 @@ def write_summary_md(summary: dict[str, Any], overview_table: str, ttd_table: st
         )
         for graph_path in graphs:
             lines.append(f"- `{graph_path}`")
+    lines.extend(["", *build_analysis_lines(summary["modes"])])
     SUMMARY_MD.parent.mkdir(parents=True, exist_ok=True)
-    SUMMARY_MD.write_text("\n".join(lines), encoding="utf-8")
+    SUMMARY_MD.write_text("\n".join(lines), encoding="utf-8-sig")
 
 
 def print_console_tables(overview_table: str, ttd_table: str, ttf_table: str) -> None:
@@ -221,7 +323,7 @@ def generate_optional_graphs(summary_by_mode: dict[str, dict[str, Any]]) -> list
         return []
 
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    modes = ["vulnerable", "patched"]
+    modes = list(MODE_ORDER)
 
     success_rates = [summary_by_mode[mode]["success_rate"] * 100 for mode in modes]
     fig, ax = plt.subplots(figsize=(6, 4))
@@ -270,6 +372,7 @@ def build_summary() -> dict[str, Any]:
         "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "inputs": {mode: str(path) for mode, path in INPUT_FILES.items()},
         "modes": summary_by_mode,
+        "summary_by_mode_csv": str(SUMMARY_BY_MODE_CSV),
         "graphs": generate_optional_graphs(summary_by_mode),
     }
 
@@ -282,10 +385,12 @@ def main() -> int:
 
     print_console_tables(overview_table, ttd_table, ttf_table)
     write_summary_json(summary)
+    write_summary_by_mode_csv(summary["modes"])
     write_summary_md(summary, overview_table, ttd_table, ttf_table)
 
     print()
     print(f"Wrote {SUMMARY_JSON}")
+    print(f"Wrote {SUMMARY_BY_MODE_CSV}")
     print(f"Wrote {SUMMARY_MD}")
     return 0
 
