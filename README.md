@@ -31,6 +31,8 @@ Requirements:
 - Python `3.11+` or `3.12`
 - Docker Desktop
 
+One-command rebuild: `./scripts/rebuild_all.ps1`
+
 Run the experiment series:
 ```powershell
 python scripts/run_experiments.py --mode all --episodes 50
