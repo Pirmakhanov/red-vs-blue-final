@@ -1,5 +1,7 @@
 param(
-    [switch]$SkipDocker
+    [switch]$SkipDocker,
+    [ValidateRange(1, 1000000)]
+    [int]$Episodes = 50
 )
 
 $ErrorActionPreference = "Stop"
@@ -91,10 +93,13 @@ try {
         $composeStarted = $true
 
         Invoke-Step -Label "Running experiments" -Action {
-            Invoke-ExternalCommand -FilePath "python" -Arguments @("scripts/run_experiments.py", "--mode", "all", "--episodes", "50")
+            Invoke-ExternalCommand -FilePath "python" -Arguments @("scripts/run_experiments.py", "--mode", "all", "--episodes", "$Episodes")
         }
     }
     else {
+        Write-Host ""
+        Write-Host "SkipDocker is enabled; Episodes=$Episodes is ignored because experiments are not re-run."
+
         Invoke-Step -Label "Checking existing metrics artifacts" -Action {
             Assert-FileExists `
                 -Path (Join-Path $repoRoot "reports/metrics_vulnerable.csv") `

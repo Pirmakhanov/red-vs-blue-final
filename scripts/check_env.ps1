@@ -65,6 +65,8 @@ function Invoke-CommandCapture {
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $scriptDir
 $allOk = $true
+$pythonOk = $false
+$daemonOk = $false
 
 Set-Location $repoRoot
 
@@ -123,6 +125,17 @@ foreach ($relativePath in $requiredFiles) {
     if (-not $exists) {
         $allOk = $false
     }
+}
+
+Write-Host ""
+if ($allOk) {
+    Write-Host "Environment ready for full rebuild."
+}
+elseif ($pythonOk -and -not $daemonOk) {
+    Write-Host "Only -SkipDocker mode is available (Docker daemon not running)."
+}
+else {
+    Write-Host "Environment NOT ready."
 }
 
 exit $(if ($allOk) { 0 } else { 1 })
