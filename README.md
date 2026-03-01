@@ -37,6 +37,16 @@ Example with custom episode count: `./scripts/rebuild_all.ps1 -Episodes 30`
 Environment check: `./scripts/check_env.ps1`
 Rebuild from existing metrics only: `./scripts/rebuild_all.ps1 -SkipDocker`
 
+## Rebuild modes
+
+| Mode | Command | Result |
+|---|---|---|
+| Full | `./scripts/rebuild_all.ps1` | up compose -> run experiments -> summarize -> export -> appendix -> down |
+| Full keep running | `./scripts/rebuild_all.ps1 -NoCleanup` | same, but leaves compose running |
+| Change N | `./scripts/rebuild_all.ps1 -Episodes 30` | runs 30 episodes per mode |
+| No Docker | `./scripts/rebuild_all.ps1 -SkipDocker` | only summarize + export (requires existing CSVs) |
+| Env check | `./scripts/check_env.ps1` | prints whether Full rebuild is available |
+
 Run the experiment series:
 ```powershell
 python scripts/run_experiments.py --mode all --episodes 50
