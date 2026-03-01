@@ -24,8 +24,7 @@ DB_INIT_SCRIPT = ROOT / "app" / "db_init.py"
 SERVER_SCRIPT = ROOT / "app" / "main.py"
 REPORTS_DIR = ROOT / "reports"
 LOGS_DIR = ROOT / "logs"
-ATTACK_TYPE = "idor"
-SERVICE = "shop"
+SERVICES_CONFIG_PATH = ROOT / "configs" / "services.json"
 CSV_FIELDNAMES = [
     "episode_id",
     "attack_type",
@@ -54,6 +53,7 @@ MODE_CONFIG = {
         "output_path": REPORTS_DIR / "metrics_patched.csv",
     },
 }
+SITE_ORDER = ("site1", "site2", "site3")
 
 
 def choose_free_port() -> int:
@@ -152,7 +152,10 @@ def start_services(
             "SERVER_LOG": str(paths["server_log"]),
             "HOST": "127.0.0.1",
             "PORT": str(app_port),
+            "SERVICE_NAME": "site1",
+            "SERVICE_VERSION": "1.0.0",
             "ENFORCE_ORDER_OWNER_CHECK": enforce_owner_check,
+            "VULN_MODE": "1" if enforce_owner_check == "0" else "0",
         }
     )
     app_stdout = paths["app_stdout"].open("w", encoding="utf-8")
@@ -224,11 +227,81 @@ def expected_for_mode(mode: str) -> dict[str, Any]:
     return config
 
 
+def load_services_config() -> dict[str, dict[str, str]]:
+    if not SERVICES_CONFIG_PATH.exists():
+        raise FileNotFoundError(f"Services config not found: {SERVICES_CONFIG_PATH}")
+
+    payload = json.loads(SERVICES_CONFIG_PATH.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("Services config must be a JSON object")
+
+    config: dict[str, dict[str, str]] = {}
+    for site_name in SITE_ORDER:
+        item = payload.get(site_name)
+        if not isinstance(item, dict):
+            raise ValueError(f"Missing config object for {site_name}")
+
+        base_url = item.get("base_url")
+        attack_type = item.get("attack_type")
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError(f"Invalid base_url for {site_name}")
+        if not isinstance(attack_type, str) or not attack_type.strip():
+            raise ValueError(f"Invalid attack_type for {site_name}")
+
+        config[site_name] = {
+            "base_url": base_url.strip(),
+            "attack_type": attack_type.strip(),
+        }
+    return config
+
+
+def resolve_sites(site: str) -> list[str]:
+    if site == "all":
+        return list(SITE_ORDER)
+    if site not in SITE_ORDER:
+        raise ValueError(f"Unsupported site: {site}")
+    return [site]
+
+
+def build_row(
+    *,
+    episode_id: str,
+    attack_type: str,
+    service: str,
+    run_id: str,
+    status: str,
+    fail_reason: str,
+    commit_hash: str,
+    attack_start_ts: str = "",
+    detect_ts: str = "",
+    deploy_ts: str = "",
+    ttd_seconds: object = "",
+    ttf_seconds: object = "",
+) -> dict[str, object]:
+    return {
+        "episode_id": episode_id,
+        "attack_type": attack_type,
+        "service": service,
+        "run_id": run_id,
+        "attack_start_ts": attack_start_ts,
+        "detect_ts": detect_ts,
+        "deploy_ts": deploy_ts,
+        "ttd_seconds": ttd_seconds,
+        "ttf_seconds": ttf_seconds,
+        "status": status,
+        "fail_reason": fail_reason,
+        "commit_hash": commit_hash,
+    }
+
+
 def build_success_row(
+    *,
     mode: str,
     run_id: str,
     commit_hash: str,
     episode_id: str,
+    service: str,
+    attack_type: str,
     red_result: dict[str, Any],
     blue_result: dict[str, Any],
     payload: dict[str, Any],
@@ -254,59 +327,98 @@ def build_success_row(
         status = "failed"
         fail_reason = "unexpected_deploy_ts"
 
-    return {
-        "episode_id": episode_id,
-        "attack_type": ATTACK_TYPE,
-        "service": SERVICE,
-        "run_id": run_id,
-        "attack_start_ts": metrics.get("attack_start_ts") or "",
-        "detect_ts": metrics.get("detect_ts") or "",
-        "deploy_ts": metrics.get("fix_ts") or "",
-        "ttd_seconds": metrics.get("ttd_seconds") if metrics.get("ttd_seconds") is not None else "",
-        "ttf_seconds": metrics.get("ttf_seconds") if metrics.get("ttf_seconds") is not None else "",
-        "status": status,
-        "fail_reason": fail_reason,
-        "commit_hash": commit_hash,
-    }
+    return build_row(
+        episode_id=episode_id,
+        attack_type=attack_type,
+        service=service,
+        run_id=run_id,
+        attack_start_ts=metrics.get("attack_start_ts") or "",
+        detect_ts=metrics.get("detect_ts") or "",
+        deploy_ts=metrics.get("fix_ts") or "",
+        ttd_seconds=metrics.get("ttd_seconds") if metrics.get("ttd_seconds") is not None else "",
+        ttf_seconds=metrics.get("ttf_seconds") if metrics.get("ttf_seconds") is not None else "",
+        status=status,
+        fail_reason=fail_reason,
+        commit_hash=commit_hash,
+    )
 
 
-def build_failure_row(mode: str, run_id: str, commit_hash: str, episode_id: str, reason: str) -> dict[str, object]:
-    return {
-        "episode_id": episode_id,
-        "attack_type": ATTACK_TYPE,
-        "service": SERVICE,
-        "run_id": run_id,
-        "attack_start_ts": "",
-        "detect_ts": "",
-        "deploy_ts": "",
-        "ttd_seconds": "",
-        "ttf_seconds": "",
-        "status": "failed",
-        "fail_reason": reason,
-        "commit_hash": commit_hash,
-    }
+def build_failure_row(
+    *,
+    run_id: str,
+    commit_hash: str,
+    episode_id: str,
+    service: str,
+    attack_type: str,
+    reason: str,
+) -> dict[str, object]:
+    return build_row(
+        episode_id=episode_id,
+        attack_type=attack_type,
+        service=service,
+        run_id=run_id,
+        status="failed",
+        fail_reason=reason,
+        commit_hash=commit_hash,
+    )
 
 
-def run_mode(
+def build_skipped_rows(
+    *,
+    run_id: str,
+    commit_hash: str,
+    service: str,
+    attack_type: str,
+    episodes: int,
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for index in range(1, episodes + 1):
+        episode_id = f"ep-{uuid.uuid4().hex[:12]}"
+        row = build_row(
+            episode_id=episode_id,
+            attack_type=attack_type,
+            service=service,
+            run_id=run_id,
+            status="skipped",
+            fail_reason="NOT_IMPLEMENTED",
+            commit_hash=commit_hash,
+        )
+        rows.append(row)
+        print(
+            json.dumps(
+                {
+                    "mode": run_id.split("_", 1)[0],
+                    "site": service,
+                    "episode_index": index,
+                    "episodes_total": episodes,
+                    "episode_id": episode_id,
+                    "status": row["status"],
+                    "fail_reason": row["fail_reason"],
+                },
+                ensure_ascii=False,
+            )
+        )
+    return rows
+
+
+def run_site1_episodes(
+    *,
     mode: str,
     episodes: int,
-    output_path: Path,
+    run_id: str,
+    commit_hash: str,
+    site_name: str,
+    attack_type: str,
     app_port: int | None = None,
     metrics_port: int | None = None,
-) -> Path:
-    if episodes < 1:
-        raise ValueError("--episodes must be >= 1")
-
+) -> list[dict[str, object]]:
     config = expected_for_mode(mode)
     resolved_app_port = app_port or choose_free_port()
     resolved_metrics_port = metrics_port or choose_free_port()
     while resolved_metrics_port == resolved_app_port:
         resolved_metrics_port = choose_free_port()
 
-    timestamp = time.strftime("%Y%m%d_%H%M%S")
-    run_id = f"{mode}_{timestamp}"
-    run_dir = LOGS_DIR / f"experiments_{run_id}"
-    commit_hash = resolve_commit_hash()
+    run_dir = LOGS_DIR / f"experiments_{run_id}_{site_name}"
     app_proc = None
     metrics_proc = None
     app_stdout = None
@@ -336,13 +448,13 @@ def run_mode(
             try:
                 red_result = run_red_episode(
                     episode_id=episode_id,
-                    site=SERVICE,
+                    site="shop",
                     app_base_url=app_base_url,
                     metrics_base_url=metrics_base_url,
                 )
                 blue_result = run_blue_episode(
                     episode_id=episode_id,
-                    site=SERVICE,
+                    site="shop",
                     log_path=str(paths["server_log"]),
                     app_base_url=app_base_url,
                     metrics_base_url=metrics_base_url,
@@ -353,16 +465,19 @@ def run_mode(
                     run_id=run_id,
                     commit_hash=commit_hash,
                     episode_id=episode_id,
+                    service=site_name,
+                    attack_type=attack_type,
                     red_result=red_result,
                     blue_result=blue_result,
                     payload=payload,
                 )
             except Exception as exc:
                 row = build_failure_row(
-                    mode=mode,
                     run_id=run_id,
                     commit_hash=commit_hash,
                     episode_id=episode_id,
+                    service=site_name,
+                    attack_type=attack_type,
                     reason=f"episode_exception:{type(exc).__name__}:{exc}",
                 )
 
@@ -371,6 +486,7 @@ def run_mode(
                 json.dumps(
                     {
                         "mode": mode,
+                        "site": site_name,
                         "episode_index": index,
                         "episodes_total": episodes,
                         "episode_id": episode_id,
@@ -381,8 +497,7 @@ def run_mode(
                 )
             )
 
-        write_metrics_csv(rows, output_path)
-        return output_path
+        return rows
     finally:
         if original_server_log is None:
             os.environ.pop("SERVER_LOG", None)
@@ -400,12 +515,66 @@ def run_mode(
             metrics_stdout.close()
 
 
-def run_selected_modes(
+def run_mode(
+    *,
     mode: str,
     episodes: int,
+    output_path: Path,
+    site: str,
+    services_config: dict[str, dict[str, str]],
+    app_port: int | None = None,
+    metrics_port: int | None = None,
+) -> Path:
+    if episodes < 1:
+        raise ValueError("--episodes must be >= 1")
+
+    selected_sites = resolve_sites(site)
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    run_id = f"{mode}_{timestamp}"
+    commit_hash = resolve_commit_hash()
+    rows: list[dict[str, object]] = []
+
+    for site_name in selected_sites:
+        site_config = services_config[site_name]
+        attack_type = site_config["attack_type"]
+
+        if site_name == "site1":
+            rows.extend(
+                run_site1_episodes(
+                    mode=mode,
+                    episodes=episodes,
+                    run_id=run_id,
+                    commit_hash=commit_hash,
+                    site_name=site_name,
+                    attack_type=attack_type,
+                    app_port=app_port,
+                    metrics_port=metrics_port,
+                )
+            )
+        else:
+            rows.extend(
+                build_skipped_rows(
+                    run_id=run_id,
+                    commit_hash=commit_hash,
+                    service=site_name,
+                    attack_type=attack_type,
+                    episodes=episodes,
+                )
+            )
+
+    write_metrics_csv(rows, output_path)
+    return output_path
+
+
+def run_selected_modes(
+    *,
+    mode: str,
+    episodes: int,
+    site: str,
     app_port: int | None = None,
     metrics_port: int | None = None,
 ) -> list[Path]:
+    services_config = load_services_config()
     if mode == "all":
         modes = ["vulnerable", "patched"]
     else:
@@ -419,6 +588,8 @@ def run_selected_modes(
                 mode=current_mode,
                 episodes=episodes,
                 output_path=output_path,
+                site=site,
+                services_config=services_config,
                 app_port=app_port,
                 metrics_port=metrics_port,
             )
@@ -427,7 +598,7 @@ def run_selected_modes(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run IDOR experiments and save metrics CSVs.")
+    parser = argparse.ArgumentParser(description="Run experiments and save metrics CSVs.")
     parser.add_argument("--episodes", type=int, default=10, help="Number of episodes to run per mode.")
     parser.add_argument(
         "--mode",
@@ -435,13 +606,20 @@ def main() -> int:
         default="all",
         help="Run one mode or both modes sequentially.",
     )
-    parser.add_argument("--app-port", type=int, default=None, help="Optional fixed app port.")
-    parser.add_argument("--metrics-port", type=int, default=None, help="Optional fixed metrics port.")
+    parser.add_argument(
+        "--site",
+        choices=["site1", "site2", "site3", "all"],
+        default="site1",
+        help="Run one configured site or all configured sites sequentially.",
+    )
+    parser.add_argument("--app-port", type=int, default=None, help="Optional fixed app port for site1 runs.")
+    parser.add_argument("--metrics-port", type=int, default=None, help="Optional fixed metrics port for site1 runs.")
     args = parser.parse_args()
 
     outputs = run_selected_modes(
         mode=args.mode,
         episodes=args.episodes,
+        site=args.site,
         app_port=args.app_port,
         metrics_port=args.metrics_port,
     )
