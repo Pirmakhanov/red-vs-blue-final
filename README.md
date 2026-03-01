@@ -25,6 +25,32 @@ This runs:
 
 `Init DB -> Start Server -> Wait /health -> Run Red -> Run Blue -> Run Pytest -> Save report -> Stop server`
 
+## Reproducibility
+
+Requirements:
+- Python `3.11+` or `3.12`
+- Docker Desktop
+
+Run the experiment series:
+```powershell
+python scripts/run_experiments.py --mode all --episodes 50
+```
+
+Aggregate the metrics:
+```powershell
+python scripts/summarize_metrics.py
+```
+
+Export the thesis subsection:
+```powershell
+python scripts/export_thesis_section.py
+```
+
+Artifacts are written to `reports/`:
+- `metrics_vulnerable.csv`, `metrics_patched.csv`
+- `summary.json`, `summary.md`, `summary_by_mode.csv`
+- `thesis_experiment_section.md`
+
 ## Existing commands (still supported)
 
 Manual service start:
