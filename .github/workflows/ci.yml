@@ -48,9 +48,8 @@ jobs:
 
       - name: Start app services
         run: |
-          set -euxo pipefail
+          set -euo pipefail
           compose_file=""
-          started="false"
           for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
             if [ -f "$f" ]; then
               compose_file="$f"
@@ -58,58 +57,56 @@ jobs:
             fi
           done
 
-          if [ -n "$compose_file" ]; then
-            docker compose -f "$compose_file" up -d
-            started="true"
-          else
-            echo "No compose file found, trying local app startup"
+          if [ -z "$compose_file" ]; then
+            echo "No compose file found. Cannot start services."
+            false
           fi
 
-          if [ "$started" = "false" ]; then
-            python -c 'import sqlite3; from pathlib import Path; db_path = Path("app/users.db"); db_path.parent.mkdir(parents=True, exist_ok=True); conn = sqlite3.connect(db_path); cur = conn.cursor(); cur.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE, password TEXT)"); cur.execute("INSERT OR IGNORE INTO users (username, password) VALUES (?, ?)", ("admin", "secret123")); conn.commit(); conn.close(); print(f"DB initialized at {db_path}")'
-          fi
-          if [ "$started" = "false" ] && [ -f app/main.py ]; then
-            python app/main.py > /tmp/app_server.log 2>&1 &
-            echo $! > /tmp/app_server.pid
-            started="true"
-          fi
-          if [ "$started" = "false" ]; then
-            echo "No compose file and no app/main.py found. Cannot start service."
-            exit 1
-          fi
+          docker compose -f "$compose_file" up -d --build
 
-          # Wait until HTTP starts responding (any non-000 code means service is up).
-          code="000"
-          for i in {1..30}; do
-            code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:5000/login || true)
-            if [ "$code" != "000" ]; then
-              echo "Service is up, HTTP $code"
-              break
-            fi
-            echo "Waiting for service on :5000..."
-            sleep 2
-          done
-          if [ "$code" = "000" ]; then
-            echo "Service did not start on :5000"
-            if [ -f /tmp/app_server.log ]; then
-              echo "---- app_server.log ----"
-              tail -n 200 /tmp/app_server.log || true
-            fi
-            if [ -n "$compose_file" ]; then
-              echo "---- docker compose logs ----"
-              docker compose -f "$compose_file" logs --no-color || true
-            fi
-            exit 1
-          fi
-          curl -I http://localhost:5000/login || true
+          wait_for_health() {
+            local name="$1"
+            local url="$2"
+            for i in $(seq 1 30); do
+              code=$(curl -s -o /dev/null -w "%{http_code}" "$url" || true)
+              if [ "$code" = "200" ]; then
+                echo "$name is healthy at $url"
+                return 0
+              fi
+              echo "Waiting for $name at $url (attempt $i/30, last code: ${code:-none})"
+              sleep 1
+            done
+            echo "$name did not become healthy at $url within 30 seconds"
+            false
+          }
+
+          wait_for_health "site1" "http://localhost:5001/health"
+          wait_for_health "site2" "http://localhost:5002/health"
+          wait_for_health "site3" "http://localhost:5003/health"
+
+          docker compose -f "$compose_file" ps
 
       - name: Run tests
         env:
           PYTHONPATH: .
-          APP_BASE_URL: http://localhost:5000
+          APP_BASE_URL: http://localhost:5001
         run: |
           set -euxo pipefail
           python -m pytest -vv
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: |
+          compose_file=""
+          for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+            if [ -f "$f" ]; then
+              compose_file="$f"
+              break
+            fi
+          done
+          if [ -n "$compose_file" ]; then
+            docker compose -f "$compose_file" logs --no-color --tail=200 || true
+          fi
 
       - name: Shutdown services
         if: always()
@@ -125,11 +122,4 @@ jobs:
             docker compose -f "$compose_file" down -v || true
           else
             docker compose down -v || true
-          fi
-          if [ -f /tmp/app_server.pid ]; then
-            kill "$(cat /tmp/app_server.pid)" || true
-          fi
-          if [ -f /tmp/app_server.log ]; then
-            echo "---- app_server.log (tail) ----"
-            tail -n 200 /tmp/app_server.log || true
           fi
