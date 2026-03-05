@@ -1,4 +1,9 @@
+import os
+
 import requests
+
+SEED_ADMIN_PASSWORD = os.getenv("SEED_ADMIN_PASSWORD", "secret123")
+
 
 def test_sql_injection_blocked():
     url = "http://localhost:5000/login"
@@ -14,7 +19,7 @@ def test_valid_login_works():
     url = "http://localhost:5000/login"
     payload = {
         "username": "admin",
-        "password": "secret123"
+        "password": SEED_ADMIN_PASSWORD
     }
     response = requests.post(url, data=payload)
 
