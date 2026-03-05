@@ -1,33 +1,44 @@
+import os
 import sqlite3
 from pathlib import Path
- 
-@app.get("/health")
-def health():
-    return {"status": "ok"}, 200
 
+DB_PATH = Path(__file__).with_name("users.db")
+SEED_ADMIN_PASSWORD = os.getenv("SEED_ADMIN_PASSWORD", "secret123")
 
 def init_db():
-    db_path = Path(__file__).with_name("users.db")
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    
-    # Создание таблицы пользователей
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE,
-            password TEXT
-        )
-    """)
-     
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-     
-    # Добавим одного пользователя
-    cursor.execute("INSERT OR IGNORE INTO users (username, password) VALUES (?, ?)", ("admin", "secret123"))
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+
+    # пример таблицы (можешь подстроить под ваш проект)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        password TEXT NOT NULL
+    )
+    """)
+
+    # seed (чтобы было что тестировать)
+    cur.execute(
+        """
+        INSERT INTO users(username, password) VALUES(?, ?)
+        ON CONFLICT(username) DO UPDATE SET password=excluded.password
+        """,
+        ("admin", SEED_ADMIN_PASSWORD),
+    )
+    cur.execute(
+        """
+        INSERT INTO users(username, password) VALUES(?, ?)
+        ON CONFLICT(username) DO UPDATE SET password=excluded.password
+        """,
+        ("user", "user123"),
+    )
 
     conn.commit()
     conn.close()
-    print("OK: users.db created and seeded")
+    print(f"[OK] DB initialized: {DB_PATH}")
 
 if __name__ == "__main__":
     init_db()

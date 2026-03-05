@@ -1,6 +1,7 @@
 # control_center.py
 import asyncio
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -97,6 +98,24 @@ class Pipeline:
     def __init__(self):
         self.server_proc: subprocess.Popen | None = None
         self.server_external: bool = False
+        self.python_executable = self.resolve_python_executable()
+        self.runtime_env = self.build_runtime_env()
+
+    @staticmethod
+    def resolve_python_executable() -> str:
+        win_venv = ROOT / ".venv" / "Scripts" / "python.exe"
+        posix_venv = ROOT / ".venv" / "bin" / "python"
+        if win_venv.exists():
+            return str(win_venv)
+        if posix_venv.exists():
+            return str(posix_venv)
+        return sys.executable
+
+    @staticmethod
+    def build_runtime_env() -> dict[str, str]:
+        env = os.environ.copy()
+        env.setdefault("SEED_ADMIN_PASSWORD", "secret123")
+        return env
 
     @staticmethod
     def is_port_open(host: str, port: int) -> bool:
@@ -112,10 +131,11 @@ class Pipeline:
             return 2, "", f"Missing file: {db_script}"
 
         p = subprocess.run(
-            [sys.executable, str(db_script)],
+            [self.python_executable, str(db_script)],
             cwd=str(APP_DIR),
             capture_output=True,
             text=True,
+            env=self.runtime_env,
         )
         return p.returncode, p.stdout, p.stderr
 
@@ -131,13 +151,14 @@ class Pipeline:
 
         self.server_external = False
         self.server_proc = subprocess.Popen(
-            [sys.executable, str(main_py)],
+            [self.python_executable, str(main_py)],
             cwd=str(APP_DIR),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            env=self.runtime_env,
         )
-        return True, "Server process started."
+        return True, f"Server process started ({self.python_executable})."
 
     def wait_server_ready(self, timeout_sec=12) -> bool:
         t0 = time.perf_counter()
@@ -181,10 +202,11 @@ class Pipeline:
 
     def run_pytest(self):
         p = subprocess.run(
-            [sys.executable, "-m", "pytest", "blue_agent/test_patch.py"],
+            [self.python_executable, "-m", "pytest", "blue_agent/test_patch.py", "-q"],
             cwd=str(ROOT),
             capture_output=True,
             text=True,
+            env=self.runtime_env,
         )
         return p.returncode, p.stdout, p.stderr
 
