@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import io
 import json
 import os
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +50,18 @@ SITE_ALIASES = {
     "site_b": "site_b_idor",
     "sitec": "site_c_business",
     "site_c": "site_c_business",
+}
+
+AUTOPILOT_DEFAULT_TARGETS = {
+    "site_a_sqli": "http://127.0.0.1:5001",
+    "site_b_idor": "http://127.0.0.1:5002",
+    "site_c_business": "http://127.0.0.1:5003",
+}
+
+AUTOPILOT_PATCHERS = {
+    "sqli": "sqli_patcher",
+    "idor_context": "idor_patcher",
+    "business_abuse": "business_patcher",
 }
 
 
@@ -185,6 +199,205 @@ def finding_signature(finding: dict[str, Any]) -> str:
     return f"{finding.get('type')}|{finding.get('severity')}|{finding.get('target_hint')}|{first_line}"
 
 
+def _autopilot_state_path(root: Path) -> Path:
+    return root / "blue_agent" / "state" / "autopilot.json"
+
+
+def _load_autopilot_state(path: Path) -> dict[str, float]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            raw = data.get("fingerprints", {})
+            if isinstance(raw, dict):
+                return {str(k): float(v) for k, v in raw.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _prune_autopilot_state(state: dict[str, float], now_ts: float, ttl_sec: int) -> dict[str, float]:
+    fresh: dict[str, float] = {}
+    for key, ts in state.items():
+        try:
+            if now_ts - float(ts) <= ttl_sec:
+                fresh[str(key)] = float(ts)
+        except Exception:
+            continue
+    return fresh
+
+
+def _save_autopilot_state(path: Path, state: dict[str, float]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "updated_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "fingerprints": state,
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _autopilot_default_target(findings: list[dict[str, Any]]) -> str:
+    for finding in findings:
+        site = str(finding.get("site") or "").strip()
+        if site and site in AUTOPILOT_DEFAULT_TARGETS:
+            return AUTOPILOT_DEFAULT_TARGETS[site]
+    return "http://127.0.0.1:5000"
+
+
+def _autopilot_targets_list() -> list[str]:
+    return [f"{site}={url}" for site, url in AUTOPILOT_DEFAULT_TARGETS.items()]
+
+
+def _finding_endpoint(finding: dict[str, Any], events_by_line: dict[int, LogEvent]) -> str:
+    try:
+        ctx = ResponseEngine._context_from_finding(finding, events_by_line)
+        endpoint = ctx.get("endpoint")
+        if endpoint:
+            return str(endpoint)
+    except Exception:
+        pass
+    for item in finding.get("evidence", []):
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        if isinstance(path, str) and path.strip():
+            return path.strip()
+    return ""
+
+
+def _autopilot_fingerprint(finding: dict[str, Any], endpoint: str, patcher_name: str) -> str:
+    finding_type = str(finding.get("type") or "").strip()
+    site = str(finding.get("site") or "").strip()
+    endpoint_val = endpoint.strip() if endpoint else ""
+    patcher = patcher_name.strip() if patcher_name else "unknown"
+    return f"{finding_type}|{site}|{endpoint_val}|{patcher}"
+
+
+def _parse_evidence_ts(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        norm = text.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(norm)
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _finding_ts(finding: dict[str, Any]) -> datetime | None:
+    evidence = finding.get("evidence")
+    if isinstance(evidence, list) and evidence:
+        first = evidence[0]
+        if isinstance(first, dict):
+            return _parse_evidence_ts(first.get("ts"))
+    return None
+
+
+def _autopilot_score(
+    finding: dict[str, Any],
+    events_by_line: dict[int, LogEvent],
+    now_dt: datetime,
+    state: dict[str, float],
+) -> tuple[int, dict[str, Any]]:
+    finding_type = str(finding.get("type") or "").strip().lower()
+    patcher_name = AUTOPILOT_PATCHERS.get(finding_type, "unknown")
+    endpoint = _finding_endpoint(finding, events_by_line)
+    fingerprint = _autopilot_fingerprint(finding, endpoint, patcher_name)
+
+    evidence = finding.get("evidence")
+    evidence_len = len(evidence) if isinstance(evidence, list) else 0
+    evidence_ts = _finding_ts(finding)
+
+    score = 0
+    reasons: list[str] = []
+
+    if evidence_ts is not None:
+        age_sec = (now_dt - evidence_ts).total_seconds()
+        if age_sec <= 60:
+            score += 10
+            reasons.append("recent_ts")
+
+    if evidence_len >= 3:
+        score += 5
+        reasons.append("repeats>=3")
+
+    if severity_rank(str(finding.get("severity") or "")) >= severity_rank("high"):
+        score += 5
+        reasons.append("severity_high")
+
+    if finding.get("chain_id") is not None:
+        score += 5
+        reasons.append("has_chain_id")
+
+    if fingerprint in state:
+        score -= 999
+        reasons.append("dedup_recent")
+
+    detail = {
+        "score": score,
+        "reasons": reasons,
+        "fingerprint": fingerprint,
+        "evidence_len": evidence_len,
+        "evidence_ts": evidence_ts.isoformat() if evidence_ts else None,
+        "endpoint": endpoint,
+    }
+    return score, detail
+
+
+def _autopilot_select_finding(
+    findings: list[dict[str, Any]],
+    events_by_line: dict[int, LogEvent],
+    state: dict[str, float],
+    now_dt: datetime,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    best: dict[str, Any] | None = None
+    best_meta: dict[str, Any] | None = None
+    best_score = None
+
+    for finding in findings:
+        finding_type = str(finding.get("type") or "").strip().lower()
+        if finding_type not in AUTOPILOT_PATCHERS:
+            continue
+        score, meta = _autopilot_score(finding, events_by_line, now_dt=now_dt, state=state)
+        if best_score is None or score > best_score:
+            best_score = score
+            best = finding
+            best_meta = meta
+
+    if best is None:
+        return None, None
+    if best_score is not None and best_score < 0:
+        return None, None
+    return best, best_meta
+
+
+def _normalize_idor_finding_for_patchers(finding: dict[str, Any]) -> dict[str, Any]:
+    if str(finding.get("type") or "") != "idor_context":
+        return finding
+    evidence = finding.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        return finding
+    first = evidence[0]
+    if not isinstance(first, dict):
+        return finding
+
+    if finding.get("path") is None:
+        finding["path"] = first.get("path")
+    if finding.get("endpoint") is None:
+        finding["endpoint"] = first.get("path")
+    if not finding.get("user_id") and first.get("user_id") is not None:
+        finding["user_id"] = first.get("user_id")
+    if not finding.get("object_id") and first.get("object_id") is not None:
+        finding["object_id"] = first.get("object_id")
+    return finding
+
+
 def run_detect(
     log_path: str,
     run_id: str,
@@ -195,8 +408,11 @@ def run_detect(
     runner = metrics or RunMetrics(run_id=run_id, out_dir=out_dir)
     runner.start_detect()
     ai_cfg = ai_settings or get_ai_settings(stage="detect")
-    ai_provider = ai_cfg.provider
+    ai_provider_requested = ai_cfg.provider
+    ai_provider_used = "stub" if not ai_cfg.enabled else ai_provider_requested
     ai_model = ai_cfg.model
+    ai_error: dict[str, Any] | None = None
+    ai_fallback_used = False
 
     events = read_events(log_path)
     findings, skipped = run_rule_detectors(events)
@@ -205,14 +421,26 @@ def run_detect(
     evidence_map = {ev.line_id: ev for ev in events}
 
     if ai_cfg.enabled:
+        client: AIClient | None = None
+        ai_exception: Exception | None = None
         try:
             client = AIClient(ai_cfg)
             findings = enrich_findings(findings, evidence_map=evidence_map, client=client)
             chains = enrich_chains(chains, client=client)
-            ai_provider = client.provider_in_use
         except Exception as exc:
+            ai_exception = exc
             runner.write_event("AI_ENRICH_ERROR", stage="detect", error=str(exc))
-            ai_provider = "stub"
+        finally:
+            if client is not None:
+                ai_state = client.runtime_state()
+                ai_provider_requested = str(ai_state.get("ai_provider_requested") or ai_provider_requested)
+                ai_provider_used = str(ai_state.get("ai_provider_used") or ai_provider_used)
+                ai_fallback_used = bool(ai_state.get("ai_fallback_used", False))
+                state_error = ai_state.get("ai_error")
+                if isinstance(state_error, dict):
+                    ai_error = state_error
+            if ai_exception is not None and ai_error is None:
+                ai_error = {"exception": str(ai_exception)}
 
     payload = build_report_payload(
         run_id=run_id,
@@ -222,8 +450,12 @@ def run_detect(
         chains=chains,
         skipped=skipped,
         ai_enabled=ai_cfg.enabled,
-        ai_provider=ai_provider,
+        ai_provider=ai_provider_used,
         ai_model=ai_model,
+        ai_provider_requested=ai_provider_requested,
+        ai_provider_used=ai_provider_used,
+        ai_error=ai_error,
+        ai_fallback_used=ai_fallback_used,
     )
     report_path = write_report(out_dir, payload)
     runner.finish_detect(
@@ -232,6 +464,340 @@ def run_detect(
     )
 
     return {"report_path": report_path, "payload": payload, "metrics": runner}
+
+
+def autopilot_tick(log_path: str, out_dir: str, run_id: str) -> dict[str, Any]:
+    root = repo_root()
+    out_path = Path(out_dir)
+    if not out_path.is_absolute():
+        out_path = root / out_path
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    log_path_obj = Path(log_path)
+    if not log_path_obj.is_absolute():
+        log_path_obj = root / log_path_obj
+
+    report_path = out_path / "blue_report.json"
+    rolling_findings: list[dict[str, Any]] = []
+    rolling_skipped: list[dict[str, Any]] = []
+    rolling_chains: list[dict[str, Any]] = []
+    total_events_processed = 0
+    existing_summary: dict[str, Any] = {}
+
+    if report_path.exists():
+        try:
+            existing = json.loads(report_path.read_text(encoding="utf-8-sig"))
+            if isinstance(existing, dict):
+                rolling_findings = [f for f in existing.get("findings", []) if isinstance(f, dict)]
+                rolling_skipped = [s for s in existing.get("skipped", []) if isinstance(s, dict)]
+                rolling_chains = [c for c in existing.get("chains", []) if isinstance(c, dict)]
+                log_info = existing.get("log", {})
+                if isinstance(log_info, dict):
+                    total_events_processed = int(log_info.get("events_processed", 0) or 0)
+                summary = existing.get("summary", {})
+                if isinstance(summary, dict):
+                    existing_summary = summary
+        except Exception:
+            pass
+
+    cursor_store = OffsetStore()
+    cursor = cursor_store.get(log_path_obj)
+    new_events, parse_skipped, new_offset, new_line_no = read_new_events_with_offset(
+        log_path=log_path_obj,
+        offset=cursor.offset,
+        line_no=cursor.line_no,
+    )
+    cursor_store.set(log_path_obj, OffsetCursor(offset=new_offset, line_no=new_line_no))
+
+    runner = RunMetrics(run_id=run_id, out_dir=out_path)
+    runner.start_detect()
+
+    findings: list[dict[str, Any]] = []
+    detector_skipped: list[dict[str, Any]] = []
+    chains: list[dict[str, Any]] = []
+    line_to_chain: dict[int, str] = {}
+
+    ai_settings = get_ai_settings(stage="watch")
+    ai_provider_requested = ai_settings.provider
+    ai_provider_used = "stub" if not ai_settings.enabled else ai_provider_requested
+    ai_model = ai_settings.model
+    ai_error: dict[str, Any] | None = None
+    ai_fallback_used = False
+
+    if new_events:
+        findings, detector_skipped = run_rule_detectors(new_events)
+        chains, line_to_chain = correlate_chains(new_events)
+        attach_chain_ids(findings, line_to_chain)
+        if ai_settings.enabled:
+            client: AIClient | None = None
+            ai_exception: Exception | None = None
+            try:
+                client = AIClient(ai_settings)
+                evidence_map = {ev.line_id: ev for ev in new_events}
+                findings = enrich_findings(findings, evidence_map=evidence_map, client=client)
+                chains = enrich_chains(chains, client=client)
+            except Exception as exc:
+                ai_exception = exc
+                runner.write_event("AI_ENRICH_ERROR", stage="autopilot", error=str(exc))
+            finally:
+                if client is not None:
+                    ai_state = client.runtime_state()
+                    ai_provider_requested = str(ai_state.get("ai_provider_requested") or ai_provider_requested)
+                    ai_provider_used = str(ai_state.get("ai_provider_used") or ai_provider_used)
+                    ai_fallback_used = bool(ai_state.get("ai_fallback_used", False))
+                    state_error = ai_state.get("ai_error")
+                    if isinstance(state_error, dict):
+                        ai_error = state_error
+                if ai_exception is not None and ai_error is None:
+                    ai_error = {"exception": str(ai_exception)}
+
+    parse_skipped_records = [
+        {
+            "detector": "log_reader",
+            "reason": str(item.get("reason", "parse_skipped")),
+            "line_id": item.get("line_id"),
+        }
+        for item in parse_skipped
+    ]
+    cycle_skipped = detector_skipped + parse_skipped_records
+    runner.finish_detect(findings_count=len(findings), skipped_count=len(cycle_skipped))
+
+    signatures = {finding_signature(f) for f in rolling_findings}
+    for finding in findings:
+        sign = finding_signature(finding)
+        if sign in signatures:
+            continue
+        signatures.add(sign)
+        rolling_findings.append(finding)
+
+    merged_chains: list[dict[str, Any]] = []
+    chain_index: dict[str, dict[str, Any]] = {}
+    chain_counter = 0
+    for chain in rolling_chains:
+        chain_id = chain.get("chain_id")
+        group_key = chain.get("group_key")
+        if chain_id:
+            key = f"chain_id:{chain_id}"
+        elif group_key:
+            key = f"group:{group_key}"
+        else:
+            key = f"idx:{chain_counter}"
+            chain_counter += 1
+        chain_index[key] = chain
+
+    for chain in chains:
+        chain_id = chain.get("chain_id")
+        group_key = chain.get("group_key")
+        if chain_id:
+            key = f"chain_id:{chain_id}"
+        elif group_key:
+            key = f"group:{group_key}"
+        else:
+            key = f"idx:{chain_counter}"
+            chain_counter += 1
+        chain_index[key] = chain
+
+    merged_chains.extend(chain_index.values())
+
+    rolling_skipped.extend(cycle_skipped)
+    if len(rolling_skipped) > 2000:
+        rolling_skipped = rolling_skipped[-2000:]
+
+    total_events_processed += len(new_events)
+
+    shared_blocks_path = root / "blue_agent" / "state" / "blocks.json"
+    out_blocks_path = out_path / "blocks.json"
+    block_result: dict[str, Any] = {
+        "blocked_count": 0,
+        "active_blocks": 0,
+        "actions": [],
+        "blocks_path": str(shared_blocks_path),
+    }
+
+    events_by_line = {ev.line_id: ev for ev in new_events}
+    actionable_findings = [f for f in findings if severity_rank(str(f.get("severity"))) >= severity_rank("medium")]
+    if actionable_findings:
+        runner.start_block()
+        response_engine = ResponseEngine(BlockStore(shared_blocks_path))
+        block_result = response_engine.process_findings(
+            actionable_findings,
+            events_by_line=events_by_line,
+            min_severity="medium",
+            allow_ai_override=bool(ai_settings.enabled and ai_settings.override),
+        )
+        runner.finish_block(blocked_count=int(block_result.get("blocked_count", 0)))
+
+    if shared_blocks_path.exists():
+        try:
+            out_blocks_path.write_text(shared_blocks_path.read_text(encoding="utf-8"), encoding="utf-8")
+        except Exception:
+            pass
+
+    if not new_events and existing_summary:
+        ai_provider_requested = str(existing_summary.get("ai_provider_requested") or ai_provider_requested)
+        ai_provider_used = str(existing_summary.get("ai_provider_used") or ai_provider_used)
+        ai_fallback_used = bool(existing_summary.get("ai_fallback_used", ai_fallback_used))
+        existing_error = existing_summary.get("ai_error")
+        if ai_error is None and isinstance(existing_error, dict):
+            ai_error = existing_error
+
+    payload = build_report_payload(
+        run_id=run_id,
+        log_path=str(log_path_obj),
+        events_processed=total_events_processed,
+        findings=rolling_findings,
+        chains=merged_chains,
+        skipped=rolling_skipped,
+        ai_enabled=ai_settings.enabled,
+        ai_provider=ai_provider_used,
+        ai_model=ai_model,
+        ai_provider_requested=ai_provider_requested,
+        ai_provider_used=ai_provider_used,
+        ai_error=ai_error,
+        ai_fallback_used=ai_fallback_used,
+    )
+    report_path = write_report(out_path, payload)
+
+    patched_count = 0
+    verify_ok = False
+    heal_report_path: Path | None = None
+
+    if os.getenv("BLUE_PATCH_ENABLE", "0") == "1":
+        now_dt = datetime.now(timezone.utc)
+        now_ts = time.time()
+        state_path = _autopilot_state_path(root)
+        state = _load_autopilot_state(state_path)
+        state = _prune_autopilot_state(state, now_ts=now_ts, ttl_sec=600)
+
+        selected, selected_meta = _autopilot_select_finding(
+            rolling_findings,
+            events_by_line=events_by_line,
+            state=state,
+            now_dt=now_dt,
+        )
+        if selected is not None and selected_meta is not None:
+            debug_payload: dict[str, Any] = {
+                "ts": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+                "patch_enable_env": os.getenv("BLUE_PATCH_ENABLE"),
+                "selected_finding": {
+                    "type": selected.get("type"),
+                    "site": selected.get("site"),
+                    "path": selected.get("path"),
+                    "endpoint": selected.get("endpoint"),
+                    "target_hint": selected.get("target_hint"),
+                },
+                "report_path": str(report_path),
+            }
+            state[selected_meta["fingerprint"]] = now_ts
+            _save_autopilot_state(state_path, state)
+
+            selected_payload = build_report_payload(
+                run_id=run_id,
+                log_path=str(log_path_obj),
+                events_processed=total_events_processed,
+                findings=[selected],
+                chains=[c for c in merged_chains if c.get("chain_id") == selected.get("chain_id")],
+                skipped=[],
+                ai_enabled=ai_settings.enabled,
+                ai_provider=ai_provider_used,
+                ai_model=ai_model,
+                ai_provider_requested=ai_provider_requested,
+                ai_provider_used=ai_provider_used,
+                ai_error=ai_error,
+                ai_fallback_used=ai_fallback_used,
+            )
+            selected_payload["autopilot"] = {
+                "selected_score": selected_meta.get("score"),
+                "selected_reasons": selected_meta.get("reasons"),
+                "selected_fingerprint": selected_meta.get("fingerprint"),
+                "selected_endpoint": selected_meta.get("endpoint"),
+                "selected_evidence_ts": selected_meta.get("evidence_ts"),
+            }
+
+            selected_report_path = out_path / "blue_report_single.json"
+            selected_report_path.write_text(
+                json.dumps(selected_payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            autopilot_selected_path = out_path / "autopilot_selected.json"
+            autopilot_selected_path.write_text(
+                json.dumps(selected_payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            debug_payload["selected_report_path"] = str(selected_report_path)
+
+            runner.start_fix()
+            heal_args = argparse.Namespace(
+                report=str(selected_report_path),
+                repo_root=str(root),
+                out=str(out_path),
+                target=_autopilot_default_target([selected]),
+                targets=_autopilot_targets_list(),
+                suggest=False,
+                apply=True,
+                replay=True,
+                top=1,
+                verify_mode="smoke",
+                unblock_on_fix=True,
+            )
+            debug_payload["heal_args"] = {
+                "report": str(selected_report_path),
+                "out": str(out_path),
+                "apply": True,
+                "replay": True,
+                "verify_mode": "smoke",
+                "unblock_on_fix": True,
+            }
+            with contextlib.redirect_stdout(io.StringIO()):
+                heal_exit = cmd_heal(heal_args)
+            heal_report_path = out_path / "heal_report.json"
+            if heal_report_path.exists():
+                try:
+                    heal_report = json.loads(heal_report_path.read_text(encoding="utf-8-sig"))
+                    heal_section = heal_report.get("heal", {})
+                    if isinstance(heal_section, dict):
+                        patched_count = int(heal_section.get("patched_files_count", 0) or 0)
+                        verify = heal_section.get("verify", {})
+                        if isinstance(verify, dict):
+                            verify_ok = bool(verify.get("tests_passed", False))
+                        debug_payload["heal_result"] = {
+                            "proposal_count": heal_section.get("proposal_count"),
+                            "patched_files_count": heal_section.get("patched_files_count"),
+                            "rollback_happened": heal_section.get("rollback_happened"),
+                            "verify_ok": verify_ok,
+                        }
+                except Exception:
+                    verify_ok = heal_exit == 0
+            else:
+                verify_ok = heal_exit == 0
+
+            debug_payload["heal_exit"] = heal_exit
+            debug_payload["heal_report_path"] = str(heal_report_path)
+            try:
+                (out_path / "autopilot_debug.json").write_text(
+                    json.dumps(debug_payload, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+
+            runner.finish_fix(
+                patched_count=patched_count,
+                patched_files_count=patched_count,
+                tests_passed=verify_ok,
+                rollback_happened=bool(patched_count and not verify_ok),
+            )
+
+    runner.finalize()
+    result = {
+        "findings_count": len(rolling_findings),
+        "blocked_count": int(block_result.get("blocked_count", 0)),
+        "patched_count": patched_count,
+        "verify_ok": bool(verify_ok),
+        "report_path": str(report_path),
+        "heal_report_path": str(heal_report_path) if heal_report_path else None,
+    }
+    return result
 
 
 def run_smoke(base_url: str) -> tuple[bool, dict[str, Any]]:
@@ -374,6 +940,16 @@ def _build_heal_patch_plan(
     proposals: list[Any] = []
     skipped: list[dict[str, Any]] = []
 
+    for finding in selected:
+        _normalize_idor_finding_for_patchers(finding)
+        evidence = finding.get("evidence")
+        if isinstance(evidence, list):
+            for ev in evidence:
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("endpoint") is None and ev.get("path") is not None:
+                    ev["endpoint"] = ev.get("path")
+
     sqli_findings = [f for f in selected if str(f.get("type")) == "sqli"]
     idor_findings = [f for f in selected if str(f.get("type")) == "idor_context"]
     business_findings = [f for f in selected if str(f.get("type")) in {"business_abuse", "race", "business_logic"}]
@@ -424,12 +1000,12 @@ def _build_heal_patch_plan(
 
 
 def _collect_block_keys(findings: list[dict[str, Any]]) -> dict[str, set[str]]:
-    keys: dict[str, set[str]] = {"ip": set(), "session_id": set()}
+    keys: dict[str, set[str]] = {"ip": set(), "session_id": set(), "user_id": set(), "endpoint": set()}
     for finding in findings:
         for ev in finding.get("evidence", []):
             if not isinstance(ev, dict):
                 continue
-            for scope in ("ip", "session_id"):
+            for scope in ("ip", "session_id", "user_id", "endpoint"):
                 value = ev.get(scope)
                 if value:
                     keys[scope].add(str(value))
@@ -544,17 +1120,32 @@ def cmd_heal(args: argparse.Namespace) -> int:
 
     selected_for_ai = _select_top_findings(report, top_n=max(0, int(args.top)))
     heal_ai_settings = get_ai_settings(stage="heal")
-    heal_ai_provider = heal_ai_settings.provider
+    heal_ai_provider_requested = heal_ai_settings.provider
+    heal_ai_provider_used = "stub" if not heal_ai_settings.enabled else heal_ai_provider_requested
     heal_ai_model = heal_ai_settings.model
+    heal_ai_error: dict[str, Any] | None = None
+    heal_ai_fallback_used = False
     fixes: list[dict[str, Any]] = []
     if heal_ai_settings.enabled:
+        heal_ai_client: AIClient | None = None
+        heal_ai_exception: Exception | None = None
         try:
             heal_ai_client = AIClient(heal_ai_settings)
             fixes = _build_ai_fixes(selected_for_ai, report=report, client=heal_ai_client)
-            heal_ai_provider = heal_ai_client.provider_in_use
         except Exception as exc:
+            heal_ai_exception = exc
             metrics.write_event("AI_HEAL_PLAN_ERROR", error=str(exc))
-            heal_ai_provider = "stub"
+        finally:
+            if heal_ai_client is not None:
+                ai_state = heal_ai_client.runtime_state()
+                heal_ai_provider_requested = str(ai_state.get("ai_provider_requested") or heal_ai_provider_requested)
+                heal_ai_provider_used = str(ai_state.get("ai_provider_used") or heal_ai_provider_used)
+                heal_ai_fallback_used = bool(ai_state.get("ai_fallback_used", False))
+                state_error = ai_state.get("ai_error")
+                if isinstance(state_error, dict):
+                    heal_ai_error = state_error
+            if heal_ai_exception is not None and heal_ai_error is None:
+                heal_ai_error = {"exception": str(heal_ai_exception)}
 
     selected_findings, proposals, skipped = _build_heal_patch_plan(
         report=report,
@@ -665,7 +1256,11 @@ def cmd_heal(args: argparse.Namespace) -> int:
         "patched_files_count": patched_files_count,
         "rollback_happened": rollback_happened,
         "ai_enabled": heal_ai_settings.enabled,
-        "ai_provider": heal_ai_provider,
+        "ai_provider": heal_ai_provider_used,
+        "ai_provider_requested": heal_ai_provider_requested,
+        "ai_provider_used": heal_ai_provider_used,
+        "ai_error": heal_ai_error,
+        "ai_fallback_used": heal_ai_fallback_used,
         "ai_model": heal_ai_model,
         "targets": targets_map,
         "fixes": fixes,
@@ -793,7 +1388,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
     response_engine = ResponseEngine(BlockStore(shared_blocks_path))
     ai_settings = get_ai_settings(stage="watch")
     ai_client = AIClient(ai_settings) if ai_settings.enabled else None
-    ai_provider_for_report = ai_settings.provider
+    ai_provider_requested_for_report = ai_settings.provider
+    ai_provider_used_for_report = "stub" if not ai_settings.enabled else ai_provider_requested_for_report
+    ai_error_for_report: dict[str, Any] | None = None
+    ai_fallback_used_for_report = False
 
     rolling_findings: list[dict[str, Any]] = []
     rolling_skipped: list[dict[str, Any]] = []
@@ -833,10 +1431,28 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     try:
                         findings = enrich_findings(findings, evidence_map=evidence_map, client=ai_client)
                         chains = enrich_chains(chains, client=ai_client)
-                        ai_provider_for_report = ai_client.provider_in_use
+                        ai_state = ai_client.runtime_state()
+                        ai_provider_requested_for_report = str(
+                            ai_state.get("ai_provider_requested") or ai_provider_requested_for_report
+                        )
+                        ai_provider_used_for_report = str(ai_state.get("ai_provider_used") or ai_provider_used_for_report)
+                        ai_fallback_used_for_report = bool(ai_state.get("ai_fallback_used", False))
+                        state_error = ai_state.get("ai_error")
+                        if isinstance(state_error, dict):
+                            ai_error_for_report = state_error
                     except Exception as exc:
                         metrics.write_event("AI_ENRICH_ERROR", stage="watch", error=str(exc))
-                        ai_provider_for_report = "stub"
+                        ai_state = ai_client.runtime_state()
+                        ai_provider_requested_for_report = str(
+                            ai_state.get("ai_provider_requested") or ai_provider_requested_for_report
+                        )
+                        ai_provider_used_for_report = str(ai_state.get("ai_provider_used") or ai_provider_used_for_report)
+                        ai_fallback_used_for_report = bool(ai_state.get("ai_fallback_used", False))
+                        state_error = ai_state.get("ai_error")
+                        if isinstance(state_error, dict):
+                            ai_error_for_report = state_error
+                        elif ai_error_for_report is None:
+                            ai_error_for_report = {"exception": str(exc)}
 
             parse_skipped_records = [
                 {
@@ -893,8 +1509,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 chains=chains,
                 skipped=rolling_skipped,
                 ai_enabled=ai_settings.enabled,
-                ai_provider=ai_provider_for_report,
+                ai_provider=ai_provider_used_for_report,
                 ai_model=ai_settings.model,
+                ai_provider_requested=ai_provider_requested_for_report,
+                ai_provider_used=ai_provider_used_for_report,
+                ai_error=ai_error_for_report,
+                ai_fallback_used=ai_fallback_used_for_report,
             )
             report_path = write_report(out_dir, payload)
 
@@ -921,6 +1541,47 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
     summary = metrics.finalize()
     print(json.dumps({"run_id": run_id, "out_dir": str(out_dir), "summary": summary}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_autopilot(args: argparse.Namespace) -> int:
+    run_id = args.run_id or "one_button"
+    out_dir = resolve_out_dir(run_id=run_id, out=args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    max_loops = None
+    if args.once:
+        max_loops = 1
+    elif args.max_loops is not None:
+        max_loops = max(0, int(args.max_loops))
+
+    try:
+        if max_loops is not None:
+            for idx in range(max_loops):
+                result = autopilot_tick(log_path=args.log, out_dir=str(out_dir), run_id=run_id)
+                print(
+                    f"[AUTO] findings={result.get('findings_count')} "
+                    f"blocked={result.get('blocked_count')} "
+                    f"patched={result.get('patched_count')} "
+                    f"verify={result.get('verify_ok')} "
+                    f"report={result.get('report_path')}"
+                )
+                if idx < max_loops - 1:
+                    time.sleep(args.interval)
+        else:
+            while True:
+                result = autopilot_tick(log_path=args.log, out_dir=str(out_dir), run_id=run_id)
+                print(
+                    f"[AUTO] findings={result.get('findings_count')} "
+                    f"blocked={result.get('blocked_count')} "
+                    f"patched={result.get('patched_count')} "
+                    f"verify={result.get('verify_ok')} "
+                    f"report={result.get('report_path')}"
+                )
+                time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print("[AUTO] stopped: keyboard_interrupt")
+
     return 0
 
 
@@ -1054,6 +1715,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds.")
     p_watch.add_argument("--max-iterations", type=int, default=0, help="Stop after N iterations (0 = infinite).")
     p_watch.set_defaults(handler=cmd_watch)
+
+    p_auto = sub.add_parser("autopilot", help="Autopilot: watch -> detect -> block -> (optional) heal/apply -> verify.")
+    p_auto.add_argument("--log", required=True, help="Path to log file.")
+    p_auto.add_argument("--interval", type=int, default=2, help="Polling interval in seconds.")
+    p_auto.add_argument("--out", default="logs/one_button", help="Output directory.")
+    p_auto.add_argument("--run-id", default="one_button", help="Run id label.")
+    p_auto.add_argument("--max-loops", type=int, default=None, help="Stop after N iterations.")
+    p_auto.add_argument("--once", action="store_true", help="Run exactly one iteration and exit.")
+    p_auto.set_defaults(handler=cmd_autopilot)
 
     p_heal = sub.add_parser("heal", help="Top-N heal pipeline: suggest/apply with backup, verify, rollback.")
     p_heal.add_argument("--report", required=True, help="Path to blue_report.json")

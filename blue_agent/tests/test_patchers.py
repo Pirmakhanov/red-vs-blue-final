@@ -49,9 +49,10 @@ def test_inject_guard_places_check_right_after_owner_match() -> None:
     assert changed is True
     lines = patched.splitlines()
     owner_idx = lines.index("    owner_match = (str(user_id) == '1')")
-    guard_idx = lines.index('    if os.getenv("BLUE_IDOR_ENFORCE", "0") == "1":')
+    guard_idx = lines.index('    if os.getenv("BLUE_IDOR_ENFORCE", "1") == "1":')
     assert guard_idx == owner_idx + 1
     assert guard_idx > lines.index("    user_id = request.headers.get('X-User-Id')")
+    assert "    if not owner_match:" in patched
     assert 'return jsonify({"ok": False, "error": "forbidden"}), 403' in patched
 
 

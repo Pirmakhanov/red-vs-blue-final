@@ -18,6 +18,7 @@ try:
     from .db import get_profile, init_db
 except ImportError:
     from db import get_profile, init_db
+import os
 
 
 SITE_NAME = "site_b_idor"
@@ -91,6 +92,9 @@ def profile_view(pid: int):
 
     # BLUE_FIX:IDOR_V1
     owner_match = str(user_id) == str(profile.owner_id)
+    if os.getenv("BLUE_IDOR_ENFORCE", "1") == "1":
+        if owner_match is False:
+            return jsonify({"ok": False, "error": "forbidden"}), 403
     # Intentionally vulnerable: owner_match is computed and logged, but not enforced.
     log_event("profile_view", 200, user_id=user_id, object_id=pid, owner_match=owner_match)
     return (

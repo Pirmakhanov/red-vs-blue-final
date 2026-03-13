@@ -11,6 +11,7 @@ _PY_FILE_HINT = re.compile(r"([A-Za-z0-9_\-./\\]+\.py)")
 _FUNC_DEF = re.compile(r"^\s*def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(")
 _OWNER_MATCH_ASSIGN = re.compile(r"^\s*owner_match\s*=\s*.+$")
 _FORBIDDEN_RETURN_RE = re.compile(r'return\s+jsonify\(\s*\{.*forbidden.*\}\s*\)\s*,\s*403')
+_ENFORCE_DEFAULT_RE = re.compile(r'os\.getenv\("BLUE_IDOR_ENFORCE",\s*"0"\)')
 
 
 def _resolve_targets(findings: list[dict[str, Any]], repo_root: Path) -> list[Path]:
@@ -27,6 +28,24 @@ def _resolve_targets(findings: list[dict[str, Any]], repo_root: Path) -> list[Pa
             if repo_root.resolve() not in candidate.parents:
                 continue
             targets.append(candidate)
+
+    if not targets:
+        for finding in findings:
+            site = str(finding.get("site") or "").strip()
+            endpoint = str(finding.get("endpoint") or finding.get("path") or "").strip()
+            if site != "site_b_idor":
+                continue
+            if not endpoint.startswith("/profile/"):
+                continue
+            candidate = (repo_root / "sites" / "site_b_idor" / "app.py").resolve()
+            if not candidate.exists() or not candidate.is_file():
+                continue
+            if red_agent_root in candidate.parents:
+                continue
+            if repo_root.resolve() not in candidate.parents:
+                continue
+            targets.append(candidate)
+
     # keep order, de-duplicate
     seen: set[Path] = set()
     out: list[Path] = []
@@ -127,6 +146,11 @@ def _is_candidate_function(lines: list[str], def_idx: int, block_text: str) -> b
 
 def _inject_guard(text: str) -> tuple[str, bool]:
     lines = text.splitlines()
+    changed_default = False
+    for idx, line in enumerate(lines):
+        if _ENFORCE_DEFAULT_RE.search(line):
+            lines[idx] = _ENFORCE_DEFAULT_RE.sub('os.getenv("BLUE_IDOR_ENFORCE", "1")', line)
+            changed_default = True
     planned: list[tuple[int, list[str]]] = []
 
     i = 0
@@ -162,14 +186,14 @@ def _inject_guard(text: str) -> tuple[str, bool]:
             owner_indent = len(owner_line) - len(owner_line.lstrip())
             guard_indent = " " * owner_indent
             guard_lines = [
-                f'{guard_indent}if os.getenv("BLUE_IDOR_ENFORCE", "0") == "1":',
-                f"{guard_indent}    if owner_match is False:",
+                f'{guard_indent}if os.getenv("BLUE_IDOR_ENFORCE", "1") == "1":',
+                f"{guard_indent}    if not owner_match:",
                 f'{guard_indent}        return jsonify({{"ok": False, "error": "forbidden"}}), 403',
             ]
             planned.append((owner_line_idx + 1, guard_lines))
         i = j
 
-    if not planned:
+    if not planned and not changed_default:
         return text, False
 
     lines_with_guards = list(lines)

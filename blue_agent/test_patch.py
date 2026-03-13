@@ -1,8 +1,10 @@
 import os
 
+import pytest
 import requests
 
 SEED_ADMIN_PASSWORD = os.getenv("SEED_ADMIN_PASSWORD", "secret123")
+pytestmark = pytest.mark.integration
 
 
 def test_sql_injection_blocked():

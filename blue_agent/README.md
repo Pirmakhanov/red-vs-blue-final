@@ -35,6 +35,26 @@ set BLUE_PATCH_ENABLE=1
 python -m blue_agent.agent defend --log logs/server.log --targets siteA=http://127.0.0.1:5001 siteB=http://127.0.0.1:5002 siteC=http://127.0.0.1:5003 --unblock-on-fix
 ```
 
+## Tests
+
+Unit tests (default, no live server required):
+
+```bash
+pytest -q
+```
+
+Integration tests (live server required):
+
+```bash
+# prerequisites
+python app/db_init.py
+set BLUE_GUARD_ENABLE=0
+python app/main.py
+
+# in another terminal
+pytest -q -m integration
+```
+
 ## Watch Demo
 
 Run in two terminals:
@@ -53,6 +73,27 @@ Expected:
 - `logs/<run_id>/blue_report.json` is updated as rolling report
 - `logs/<run_id>/metrics.jsonl` contains detect/block timing and counters
 
+## One-Button Autopilot
+
+Command:
+
+```bash
+python -m blue_agent.agent autopilot --log logs/server.log --interval 2 --out logs/one_button --run-id one_button
+```
+
+Environment flags:
+
+- `BLUE_PATCH_ENABLE=0|1` (allow auto-apply if set to `1`)
+- `BLUE_GUARD_ENABLE=0|1` (app guard toggle, for demos)
+- `BLUE_AI_ALLOW_STUB_FALLBACK=0|1` (strict vs fallback AI)
+
+Reports and outputs:
+
+- `logs/one_button/blue_report.json`
+- `logs/one_button/heal_report.json` (only when apply runs)
+- `logs/one_button/metrics.jsonl`
+- `logs/one_button/blocks.json`
+
 ## AI Enrichment (optional)
 
 AI enrichment is ON by default.
@@ -69,9 +110,10 @@ Environment variables:
 
 - `OPENAI_API_KEY` (required for provider `openai`; never stored in repo)
 - `BLUE_AI_ENABLE=0|1` (default `1`)
-- `BLUE_AI_PROVIDER=openai|stub` (default `openai`, auto-fallback to `stub` if key missing)
+- `BLUE_AI_PROVIDER=openai|stub` (default `openai`)
 - `BLUE_AI_MODEL=<model>` (optional override; defaults: `gpt-5-mini` for watch/detect, `gpt-5.2` for heal)
 - `BLUE_AI_TIMEOUT=8` (seconds)
+- `BLUE_AI_ALLOW_STUB_FALLBACK=0|1` (default `0`)
 - `BLUE_AI_OVERRIDE=0|1` (default `0`)
 
 Provider behavior:
@@ -81,23 +123,31 @@ Provider behavior:
 
 Safety behavior:
 
-- Missing key / API errors / timeout / invalid JSON never break pipeline: automatic fallback to `stub`.
+- Default strict mode (`BLUE_AI_ALLOW_STUB_FALLBACK=0`): OpenAI errors are surfaced (`summary.ai_error`), no silent fallback to `stub`.
+- Optional fallback mode (`BLUE_AI_ALLOW_STUB_FALLBACK=1`): OpenAI errors fallback to `stub`, with `summary.ai_fallback_used=true`.
 - Deterministic block policy remains active by default.
 - AI-recommended blocks are used only when `BLUE_AI_OVERRIDE=1`.
 
 Where AI output appears:
 
 - `blue_report.json` -> `findings[].ai_*` and `chains[].ai_narrative`
-- `summary.ai_enabled`, `summary.ai_provider`, `summary.ai_model`
+- `summary.ai_enabled`, `summary.ai_provider_requested`, `summary.ai_provider_used`, `summary.ai_fallback_used`, `summary.ai_error`, `summary.ai_model`
+- `heal_report.json` -> `heal.ai_provider_requested`, `heal.ai_provider_used`, `heal.ai_fallback_used`, `heal.ai_error`
 
-PowerShell example:
+PowerShell examples:
 
 ```powershell
+# strict GPT mode (recommended default)
 $env:OPENAI_API_KEY="sk-..."
 $env:BLUE_AI_ENABLE="1"
 $env:BLUE_AI_PROVIDER="openai"
+$env:BLUE_AI_ALLOW_STUB_FALLBACK="0"
 $env:BLUE_AI_MODEL="gpt-5-mini"   # watch/detect
 python -m blue_agent.agent watch --log logs/server.log
+
+# optional fallback to deterministic stub on OpenAI errors
+$env:BLUE_AI_ALLOW_STUB_FALLBACK="1"
+python -m blue_agent.agent detect --log logs/server.log
 
 $env:BLUE_AI_MODEL="gpt-5.2"       # heal
 python -m blue_agent.agent heal --report logs/<run_id>/blue_report.json --suggest

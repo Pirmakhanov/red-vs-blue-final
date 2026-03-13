@@ -22,11 +22,59 @@ def _safe_confidence(value: Any, default: float = 0.7) -> float:
     return num
 
 
+class AIProviderError(RuntimeError):
+    def __init__(self, error: dict[str, Any]):
+        self.error = error
+        message = (
+            str(error.get("message") or "")
+            or str(error.get("text") or "")
+            or str(error.get("exception") or "")
+            or "ai_provider_error"
+        )
+        super().__init__(message)
+
+
 class AIClient:
     def __init__(self, settings: AISettings):
         self.settings = settings
-        self.provider_in_use = settings.provider
+        self.provider_requested = settings.provider
+        self.provider_in_use = "stub" if not settings.enabled else settings.provider
+        self.fallback_used = False
+        self.last_error: dict[str, Any] | None = None
         self._responses_url = os.getenv("OPENAI_RESPONSES_URL", "https://api.openai.com/v1/responses")
+
+    def runtime_state(self) -> dict[str, Any]:
+        provider_used = self.provider_in_use
+        if provider_used not in {"openai", "stub"}:
+            provider_used = "stub"
+        return {
+            "ai_provider_requested": self.provider_requested,
+            "ai_provider_used": provider_used,
+            "ai_fallback_used": bool(self.fallback_used),
+            "ai_error": dict(self.last_error) if isinstance(self.last_error, dict) else None,
+        }
+
+    def _remember_error(
+        self,
+        *,
+        status: int | None = None,
+        message: str | None = None,
+        text: str | None = None,
+        exception: Exception | str | None = None,
+    ) -> dict[str, Any]:
+        error: dict[str, Any] = {}
+        if status is not None:
+            error["status"] = int(status)
+        if message:
+            error["message"] = str(message)
+        if text:
+            error["text"] = str(text)[:1000]
+        if exception is not None:
+            error["exception"] = str(exception)
+        if not error:
+            error["message"] = "ai_provider_error"
+        self.last_error = error
+        return error
 
     def complete_json(
         self,
@@ -41,13 +89,28 @@ class AIClient:
 
         provider = self.settings.provider
         if provider == "openai":
-            result = self._reason_openai(task=task, payload=payload, schema=schema, system_prompt=system_prompt)
-            if isinstance(result, dict):
+            try:
+                result = self._reason_openai(task=task, payload=payload, schema=schema, system_prompt=system_prompt)
                 self.provider_in_use = "openai"
                 return result
+            except AIProviderError:
+                if self.settings.allow_stub_fallback:
+                    self.provider_in_use = "stub"
+                    self.fallback_used = True
+                    return self._reason_stub(task=task, payload=payload)
+                self.provider_in_use = "openai"
+                raise
 
-        self.provider_in_use = "stub"
-        return self._reason_stub(task=task, payload=payload)
+        if provider == "stub":
+            self.provider_in_use = "stub"
+            return self._reason_stub(task=task, payload=payload)
+
+        error = self._remember_error(message=f"unsupported_provider:{provider}")
+        if self.settings.allow_stub_fallback:
+            self.provider_in_use = "stub"
+            self.fallback_used = True
+            return self._reason_stub(task=task, payload=payload)
+        raise AIProviderError(error)
 
     def reason(self, payload: dict[str, Any], task: str = "finding") -> dict[str, Any]:
         return self.complete_json(task=task, payload=payload)
@@ -115,10 +178,10 @@ class AIClient:
         payload: dict[str, Any],
         schema: dict[str, Any] | None,
         system_prompt: str,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any]:
         api_key = os.getenv("OPENAI_API_KEY", "").strip()
         if not api_key:
-            return None
+            raise AIProviderError(self._remember_error(message="OPENAI_API_KEY is missing"))
 
         timeout = max(1, int(self.settings.timeout_sec))
         prompt = system_prompt or self._default_prompt(task)
@@ -159,13 +222,64 @@ class AIClient:
                 json=request_body,
                 timeout=timeout,
             )
-            if response.status_code >= 400:
-                return None
+        except requests.Timeout as exc:
+            raise AIProviderError(self._remember_error(message="openai_timeout", exception=exc)) from exc
+        except requests.RequestException as exc:
+            raise AIProviderError(self._remember_error(message="openai_request_error", exception=exc)) from exc
+        except Exception as exc:
+            raise AIProviderError(self._remember_error(message="openai_request_exception", exception=exc)) from exc
+
+        if response.status_code >= 400:
+            message = ""
+            try:
+                body = response.json()
+                if isinstance(body, dict):
+                    error_block = body.get("error", {})
+                    if isinstance(error_block, dict):
+                        message = str(error_block.get("message", "")).strip()
+            except Exception:
+                pass
+            if not message:
+                message = f"openai_http_{response.status_code}"
+            raise AIProviderError(
+                self._remember_error(
+                    status=response.status_code,
+                    message=message,
+                    text=response.text,
+                )
+            )
+
+        try:
             data = response.json()
-            text = self._extract_text(data)
-            return self._parse_json_strict(text)
-        except Exception:
-            return None
+        except ValueError as exc:
+            raise AIProviderError(
+                self._remember_error(
+                    status=response.status_code,
+                    message="openai_invalid_json_response",
+                    text=response.text,
+                    exception=exc,
+                )
+            ) from exc
+
+        text = self._extract_text(data)
+        if not text:
+            raise AIProviderError(
+                self._remember_error(
+                    status=response.status_code,
+                    message="openai_empty_output_text",
+                    text=response.text,
+                )
+            )
+        parsed = self._parse_json_strict(text)
+        if not isinstance(parsed, dict):
+            raise AIProviderError(
+                self._remember_error(
+                    status=response.status_code,
+                    message="openai_invalid_json_payload",
+                    text=text,
+                )
+            )
+        return parsed
 
     def _reason_stub(self, task: str, payload: dict[str, Any]) -> dict[str, Any]:
         task_name = (task or "finding").strip().lower()
@@ -255,4 +369,3 @@ class AIClient:
                 "reason": f"ai_recommendation:{finding_type}",
             },
         }
-

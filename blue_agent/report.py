@@ -65,6 +65,10 @@ def build_report_payload(
     ai_enabled: bool = False,
     ai_provider: str | None = None,
     ai_model: str | None = None,
+    ai_provider_requested: str | None = None,
+    ai_provider_used: str | None = None,
+    ai_error: dict[str, Any] | None = None,
+    ai_fallback_used: bool = False,
 ) -> dict[str, Any]:
     normalized = [normalize_finding(f) for f in findings]
     normalized_chains = [normalize_chain(c) for c in chains]
@@ -83,7 +87,11 @@ def build_report_payload(
             "chains_count": len(normalized_chains),
             "skipped_count": len(skipped),
             "ai_enabled": bool(ai_enabled),
-            "ai_provider": ai_provider,
+            "ai_provider": ai_provider_used or ai_provider,
+            "ai_provider_requested": ai_provider_requested or ai_provider,
+            "ai_provider_used": ai_provider_used or ai_provider,
+            "ai_error": ai_error,
+            "ai_fallback_used": bool(ai_fallback_used),
             "ai_model": ai_model,
         },
         "findings": normalized,

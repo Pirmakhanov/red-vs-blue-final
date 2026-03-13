@@ -16,4 +16,5 @@ sites/*/*.db
 
 blue_agent/state/offset.json
 blue_agent/state/blocks.json
+blue_agent/state/autopilot.json
 !blue_agent/state/*.example.json

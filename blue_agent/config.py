@@ -28,6 +28,7 @@ class AISettings:
     provider: str
     model: str
     timeout_sec: int
+    allow_stub_fallback: bool
     override: bool
     stage: str
 
@@ -50,14 +51,12 @@ def get_ai_settings(stage: str = "watch") -> AISettings:
     if timeout_sec <= 0:
         timeout_sec = 8
 
-    if provider == "openai" and not os.getenv("OPENAI_API_KEY", "").strip():
-        provider = "stub"
-
     return AISettings(
         enabled=_env_bool("BLUE_AI_ENABLE", True),
         provider=provider,
         model=model,
         timeout_sec=timeout_sec,
+        allow_stub_fallback=_env_bool("BLUE_AI_ALLOW_STUB_FALLBACK", False),
         override=_env_bool("BLUE_AI_OVERRIDE", False),
         stage=stage_name,
     )

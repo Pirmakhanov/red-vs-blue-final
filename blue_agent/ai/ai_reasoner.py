@@ -17,14 +17,14 @@ _FINDING_SCHEMA: dict[str, Any] = {
         "ai_notes": {"type": "string"},
         "ai_recommended_block": {
             "type": "object",
-            "additionalProperties": True,
+            "additionalProperties": False,
             "properties": {
                 "scope": {"type": "string"},
                 "ttl_seconds": {"type": "number"},
                 "reason": {"type": "string"},
-                "value": {"type": "string"},
+                "value": {"type": ["string", "null"]},
             },
-            "required": ["scope", "ttl_seconds", "reason"],
+            "required": ["scope", "ttl_seconds", "reason", "value"],
         },
     },
     "required": [
@@ -288,4 +288,3 @@ def enrich_chains(chains: list[dict[str, Any]], client: AIClient) -> list[dict[s
         item.update(ai_fields)
         out.append(item)
     return out
-
