@@ -120,6 +120,33 @@ def target_for_finding(finding: dict[str, Any], default_target: str, targets_map
     return default_target
 
 
+def _verification_headers() -> dict[str, str]:
+    # Use synthetic identifiers to avoid hitting existing IP/session blocks during verify.
+    ts = time.time_ns()
+    octet = int(ts % 250) + 1
+    return {
+        "X-Forwarded-For": f"203.0.113.{octet}",
+        "X-Session-Id": f"verify-{ts}",
+    }
+
+
+def _finding_types_for_target(
+    findings: list[dict[str, Any]],
+    target: str,
+    default_target: str,
+    targets_map: dict[str, str],
+) -> set[str]:
+    types: set[str] = set()
+    for finding in findings:
+        mapped = target_for_finding(finding, default_target=default_target, targets_map=targets_map)
+        if mapped != target:
+            continue
+        ftype = str(finding.get("type") or "").strip().lower()
+        if ftype:
+            types.add(ftype)
+    return types
+
+
 def verify_for_heal(
     findings: list[dict[str, Any]],
     default_target: str,
@@ -141,14 +168,30 @@ def verify_for_heal(
         per_target: list[dict[str, Any]] = []
         all_ok = True
         for target in targets:
+            headers = _verification_headers()
+            finding_types = _finding_types_for_target(
+                findings,
+                target=target,
+                default_target=default_target,
+                targets_map=targets_map,
+            )
             result = verify_pipeline(
                 target_url=target,
                 verify_mode="smoke",
                 repo_root=root,
                 python_exec=python_exec,
+                finding_types=finding_types,
+                headers=headers,
             )
             all_ok = all_ok and bool(result.get("tests_passed", False))
-            per_target.append({"target": target, **result})
+            per_target.append(
+                {
+                    "target": target,
+                    "finding_types": sorted(finding_types),
+                    "headers": headers,
+                    **result,
+                }
+            )
         return {
             "smoke_ok": all_ok,
             "pytest_ok": None,
@@ -162,11 +205,20 @@ def verify_for_heal(
     primary_target = default_target
     if findings:
         primary_target = target_for_finding(findings[0], default_target=default_target, targets_map=targets_map)
+    headers = _verification_headers()
+    finding_types = _finding_types_for_target(
+        findings,
+        target=primary_target,
+        default_target=default_target,
+        targets_map=targets_map,
+    )
     return verify_pipeline(
         target_url=primary_target,
         verify_mode=mode,
         repo_root=root,
         python_exec=python_exec,
+        finding_types=finding_types,
+        headers=headers,
     )
 
 

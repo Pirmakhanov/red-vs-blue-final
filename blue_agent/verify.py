@@ -9,7 +9,24 @@ from typing import Any
 import requests
 
 
-def _run_smoke(target_url: str, include_login: bool = True) -> tuple[bool, dict[str, Any]]:
+def _extract_ok(resp: requests.Response) -> bool | None:
+    try:
+        payload = resp.json()
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    ok_val = payload.get("ok")
+    if isinstance(ok_val, bool):
+        return ok_val
+    return None
+
+
+def _run_smoke(
+    target_url: str,
+    include_login: bool = True,
+    headers: dict[str, str] | None = None,
+) -> tuple[bool, dict[str, Any]]:
     seed_password = os.getenv("SEED_ADMIN_PASSWORD", "secret123")
     details: dict[str, Any] = {
         "target_url": target_url,
@@ -22,7 +39,7 @@ def _run_smoke(target_url: str, include_login: bool = True) -> tuple[bool, dict[
     }
 
     try:
-        health = requests.get(f"{target_url.rstrip('/')}/health", timeout=3)
+        health = requests.get(f"{target_url.rstrip('/')}/health", headers=headers, timeout=3)
         details["health_status"] = health.status_code
         details["health_ok"] = health.status_code == 200
     except Exception as exc:
@@ -33,6 +50,7 @@ def _run_smoke(target_url: str, include_login: bool = True) -> tuple[bool, dict[
             login = requests.post(
                 f"{target_url.rstrip('/')}/login",
                 data={"username": "admin", "password": seed_password},
+                headers=headers,
                 timeout=3,
             )
             details["login_status"] = login.status_code
@@ -52,12 +70,57 @@ def _run_smoke(target_url: str, include_login: bool = True) -> tuple[bool, dict[
     return bool(details["health_ok"] and details["login_ok"]), details
 
 
-def _run_health_only(target_url: str) -> tuple[bool, dict[str, Any]]:
-    smoke_ok, details = _run_smoke(target_url=target_url, include_login=False)
+def _run_health_only(target_url: str, headers: dict[str, str] | None = None) -> tuple[bool, dict[str, Any]]:
+    smoke_ok, details = _run_smoke(target_url=target_url, include_login=False, headers=headers)
     details["login_status"] = None
     details["login_skipped"] = True
     details["login_skip_reason"] = "verify_mode_smoke"
     return smoke_ok, details
+
+
+def _run_sqli_smoke(target_url: str, headers: dict[str, str] | None = None) -> tuple[bool, dict[str, Any]]:
+    seed_password = os.getenv("SEED_ADMIN_PASSWORD", "secret123")
+    details: dict[str, Any] = {
+        "target_url": target_url,
+        "positive_status": None,
+        "positive_ok": False,
+        "positive_ok_field": None,
+        "negative_status": None,
+        "negative_ok": False,
+        "negative_ok_field": None,
+        "errors": [],
+        "headers": headers or {},
+    }
+
+    try:
+        positive = requests.post(
+            f"{target_url.rstrip('/')}/login",
+            data={"username": "admin", "password": seed_password},
+            headers=headers,
+            timeout=3,
+        )
+        details["positive_status"] = positive.status_code
+        ok_val = _extract_ok(positive)
+        details["positive_ok_field"] = ok_val
+        details["positive_ok"] = bool(positive.status_code == 200 and ok_val is True)
+    except Exception as exc:
+        details["errors"].append(f"positive:{exc}")
+
+    try:
+        negative = requests.post(
+            f"{target_url.rstrip('/')}/login",
+            data={"username": "admin' OR '1'='1", "password": "x"},
+            headers=headers,
+            timeout=3,
+        )
+        details["negative_status"] = negative.status_code
+        ok_val = _extract_ok(negative)
+        details["negative_ok_field"] = ok_val
+        details["negative_ok"] = bool(negative.status_code in {401, 403} and ok_val is False)
+    except Exception as exc:
+        details["errors"].append(f"negative:{exc}")
+
+    return bool(details["positive_ok"] and details["negative_ok"]), details
 
 
 def _run_pytest(python_exec: str, repo_root: Path) -> tuple[bool, dict[str, Any]]:
@@ -77,6 +140,8 @@ def verify(
     verify_mode: str = "both",
     repo_root: Path | None = None,
     python_exec: str | None = None,
+    finding_types: set[str] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     mode = (verify_mode or "both").strip().lower()
     if mode not in {"smoke", "pytest", "both"}:
@@ -90,20 +155,30 @@ def verify(
     smoke_details: dict[str, Any]
     pytest_details: dict[str, Any]
 
+    types = {str(t).strip().lower() for t in (finding_types or set())}
+    sqli_ok: bool | None = None
+    sqli_details: dict[str, Any] | None = None
+
     if mode == "smoke":
-        smoke_ok, smoke_details = _run_health_only(target_url=target_url)
+        smoke_ok, smoke_details = _run_health_only(target_url=target_url, headers=headers)
         pytest_ok = None
         pytest_details = {"skipped": True, "reason": "verify_mode_smoke"}
         tests_passed = bool(smoke_ok)
+        if "sqli" in types:
+            sqli_ok, sqli_details = _run_sqli_smoke(target_url=target_url, headers=headers)
+            tests_passed = bool(tests_passed and sqli_ok)
     elif mode == "pytest":
         smoke_ok = None
         smoke_details = {"skipped": True, "reason": "verify_mode_pytest"}
         pytest_ok, pytest_details = _run_pytest(python_exec=py_exec, repo_root=root)
         tests_passed = bool(pytest_ok)
     else:
-        smoke_ok, smoke_details = _run_smoke(target_url=target_url)
+        smoke_ok, smoke_details = _run_smoke(target_url=target_url, headers=headers)
         pytest_ok, pytest_details = _run_pytest(python_exec=py_exec, repo_root=root)
         tests_passed = bool(smoke_ok and pytest_ok)
+        if "sqli" in types:
+            sqli_ok, sqli_details = _run_sqli_smoke(target_url=target_url, headers=headers)
+            tests_passed = bool(tests_passed and sqli_ok)
 
     return {
         "smoke_ok": smoke_ok,
@@ -112,5 +187,6 @@ def verify(
         "details": {
             "smoke": smoke_details,
             "pytest": pytest_details,
+            "sqli": sqli_details,
         },
     }

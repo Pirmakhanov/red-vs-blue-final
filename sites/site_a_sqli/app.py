@@ -85,8 +85,9 @@ def login():
     try:
         cur = conn.cursor()
         # BLUE_FIX:SQLI_V1
-        query = f"SELECT id FROM users WHERE username='{username}' AND password='{password}'"
-        cur.execute(query)
+        query = "SELECT id FROM users WHERE username=? AND password=?"
+        params = (username, password)
+        cur.execute(query, params)
         user = cur.fetchone()
     finally:
         conn.close()
