@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,11 +19,10 @@ try:
     from .db import get_profile, init_db
 except ImportError:
     from db import get_profile, init_db
-import os
 
 
 SITE_NAME = "site_b_idor"
-LOG_PATH = REPO_ROOT / "logs" / "server.log"
+LOG_PATH = Path(os.getenv("SITE_LOG_PATH", str(REPO_ROOT / "logs" / "server.log")))
 LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__)
@@ -85,18 +85,20 @@ def health():
 @app.get("/profile/<int:pid>")
 def profile_view(pid: int):
     user_id = request.headers.get("X-User-Id")
+    session_id = request.cookies.get("session_id") or request.headers.get("X-Session-Id")
     profile = get_profile(pid)
     if profile is None:
-        log_event("profile_view", 404, user_id=user_id, object_id=pid, owner_match=None)
+        log_event("profile_view", 404, user_id=user_id, object_id=pid, owner_match=None, session_id=session_id)
         return jsonify({"ok": False, "error": "not_found"}), 404
 
     # BLUE_FIX:IDOR_V1
     owner_match = str(user_id) == str(profile.owner_id)
-    if os.getenv("BLUE_IDOR_ENFORCE", "1") == "1":
+    if os.getenv("BLUE_IDOR_ENFORCE", "0") == "1":
         if owner_match is False:
+            log_event("profile_view", 403, user_id=user_id, object_id=pid, owner_match=owner_match, session_id=session_id)
             return jsonify({"ok": False, "error": "forbidden"}), 403
     # Intentionally vulnerable: owner_match is computed and logged, but not enforced.
-    log_event("profile_view", 200, user_id=user_id, object_id=pid, owner_match=owner_match)
+    log_event("profile_view", 200, user_id=user_id, object_id=pid, owner_match=owner_match, session_id=session_id)
     return (
         jsonify(
             {
@@ -112,7 +114,9 @@ def profile_view(pid: int):
 
 def main() -> None:
     init_db()
-    app.run(host="127.0.0.1", port=5002, debug=False)
+    host = os.getenv("HOST", "0.0.0.0")
+    port = int(os.getenv("PORT", "5000"))
+    app.run(host=host, port=port, debug=False)
 
 
 init_db()

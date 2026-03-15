@@ -107,7 +107,19 @@ class ResponseEngine:
                 )
 
         elif finding_type in {"idor_context", "idor"}:
-            if context.get("session_id"):
+            if context.get("endpoint"):
+                actions.append(
+                    {
+                        "scope": "endpoint",
+                        "value": context["endpoint"],
+                        "ttl_sec": 900,
+                        "reason": reason,
+                        "finding_type": finding_type,
+                        "severity": severity,
+                        "meta": {"user_id": context.get("user_id"), "ip": context.get("ip")},
+                    }
+                )
+            elif context.get("session_id"):
                 actions.append(
                     {
                         "scope": "session_id",

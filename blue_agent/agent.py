@@ -113,6 +113,80 @@ def parse_targets_kv(items: list[str] | None) -> dict[str, str]:
     return targets
 
 
+def _split_log_sources(raw: str) -> list[str]:
+    values: list[str] = []
+    for chunk in raw.replace("\n", ";").split(";"):
+        item = chunk.strip()
+        if item:
+            values.append(item)
+    return values
+
+
+def resolve_log_sources(log_path: str | Path | None) -> tuple[list[Path], list[Path]]:
+    root = repo_root()
+    raw_candidates: list[str] = []
+
+    env_sources = os.getenv("BLUE_LOG_SOURCES", "").strip()
+    if env_sources:
+        raw_candidates.extend(_split_log_sources(env_sources))
+
+    if not raw_candidates and log_path is not None:
+        raw_candidates.extend(_split_log_sources(str(log_path)))
+
+    if not raw_candidates:
+        raw_candidates.append("logs/server.log")
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for item in raw_candidates:
+        path = Path(item)
+        if not path.is_absolute():
+            path = root / path
+        path = path.resolve()
+        if path in seen:
+            continue
+        seen.add(path)
+        candidates.append(path)
+
+    used: list[Path] = []
+    missing: list[Path] = []
+    for candidate in candidates:
+        if candidate.exists():
+            used.append(candidate)
+        else:
+            missing.append(candidate)
+
+    return used, missing
+
+
+def read_events_from_sources(log_path: str | Path | None) -> tuple[list[LogEvent], list[str], list[str]]:
+    used_sources, missing_sources = resolve_log_sources(log_path)
+    merged: list[LogEvent] = []
+    line_counter = 0
+
+    for source in used_sources:
+        source_events = read_events(source)
+        for ev in source_events:
+            line_counter += 1
+            ev.line_id = line_counter
+            ev.data = dict(ev.data or {})
+            ev.data.setdefault("log_source", str(source))
+            merged.append(ev)
+
+    return merged, [str(path) for path in used_sources], [str(path) for path in missing_sources]
+
+
+def resolve_blocks_path(root: Path | None = None) -> Path:
+    base = root or repo_root()
+    env_path = os.getenv("BLUE_BLOCKS_PATH", "").strip()
+    if env_path:
+        candidate = Path(env_path)
+        if not candidate.is_absolute():
+            candidate = base / candidate
+        return candidate.resolve()
+    return (base / "blue_agent" / "state" / "blocks.json").resolve()
+
+
 def target_for_finding(finding: dict[str, Any], default_target: str, targets_map: dict[str, str]) -> str:
     site = str(finding.get("site") or "").strip()
     if site and site in targets_map:
@@ -466,7 +540,10 @@ def run_detect(
     ai_error: dict[str, Any] | None = None
     ai_fallback_used = False
 
-    events = read_events(log_path)
+    events, log_sources_used, log_sources_missing = read_events_from_sources(log_path)
+    for missing_source in log_sources_missing:
+        runner.write_event("LOG_SOURCE_MISSING", path=missing_source)
+
     findings, skipped = run_rule_detectors(events)
     chains, line_to_chain = correlate_chains(events)
     attach_chain_ids(findings, line_to_chain)
@@ -496,11 +573,13 @@ def run_detect(
 
     payload = build_report_payload(
         run_id=run_id,
-        log_path=log_path,
+        log_path=str(log_path),
         events_processed=len(events),
         findings=findings,
         chains=chains,
         skipped=skipped,
+        log_sources_used=log_sources_used,
+        log_sources_missing=log_sources_missing,
         ai_enabled=ai_cfg.enabled,
         ai_provider=ai_provider_used,
         ai_model=ai_model,
@@ -657,7 +736,7 @@ def autopilot_tick(log_path: str, out_dir: str, run_id: str) -> dict[str, Any]:
 
     total_events_processed += len(new_events)
 
-    shared_blocks_path = root / "blue_agent" / "state" / "blocks.json"
+    shared_blocks_path = resolve_blocks_path(root)
     out_blocks_path = out_path / "blocks.json"
     block_result: dict[str, Any] = {
         "blocked_count": 0,
@@ -1065,7 +1144,7 @@ def _collect_block_keys(findings: list[dict[str, Any]]) -> dict[str, set[str]]:
 
 
 def _unblock_after_fix(root: Path, findings: list[dict[str, Any]]) -> dict[str, Any]:
-    blocks_path = root / "blue_agent" / "state" / "blocks.json"
+    blocks_path = resolve_blocks_path(root)
     if not blocks_path.exists():
         return {"blocks_path": str(blocks_path), "removed_count": 0, "reason": "blocks_file_missing"}
 
@@ -1435,7 +1514,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     cursor = cursor_store.get(log_path)
 
     metrics = RunMetrics(run_id=run_id, out_dir=out_dir)
-    shared_blocks_path = repo_root() / "blue_agent" / "state" / "blocks.json"
+    shared_blocks_path = resolve_blocks_path(repo_root())
     out_blocks_path = out_dir / "blocks.json"
     response_engine = ResponseEngine(BlockStore(shared_blocks_path))
     ai_settings = get_ai_settings(stage="watch")
@@ -1664,10 +1743,11 @@ def cmd_defend(args: argparse.Namespace) -> int:
         ai_settings=ai_settings,
     )
     report_path = Path(detect_result["report_path"])
-    log_path = Path(args.log)
-    if not log_path.is_absolute():
-        log_path = repo_root() / log_path
-    events = read_events(log_path)
+    events, log_sources_used, log_sources_missing = read_events_from_sources(args.log)
+    if log_sources_missing:
+        metrics.write_event("LOG_SOURCES_MISSING", sources=log_sources_missing)
+    if log_sources_used:
+        metrics.write_event("LOG_SOURCES_USED", sources=log_sources_used)
     events_by_line = {ev.line_id: ev for ev in events}
     findings = [f for f in detect_result["payload"].get("findings", []) if isinstance(f, dict)]
     actionable = [f for f in findings if severity_rank(str(f.get("severity"))) >= severity_rank("medium")]
@@ -1676,11 +1756,11 @@ def cmd_defend(args: argparse.Namespace) -> int:
         "blocked_count": 0,
         "active_blocks": 0,
         "actions": [],
-        "blocks_path": str(repo_root() / "blue_agent" / "state" / "blocks.json"),
+        "blocks_path": str(resolve_blocks_path(repo_root())),
     }
     if actionable:
         metrics.start_block()
-        response_engine = ResponseEngine(BlockStore(repo_root() / "blue_agent" / "state" / "blocks.json"))
+        response_engine = ResponseEngine(BlockStore(resolve_blocks_path(repo_root())))
         block_result = response_engine.process_findings(
             actionable,
             events_by_line=events_by_line,

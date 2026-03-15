@@ -19,6 +19,15 @@ _CACHE: dict[str, Any] = {
 }
 
 
+def _resolve_blocks_path(blocks_path: str | Path | None = None) -> Path:
+    if blocks_path:
+        return Path(blocks_path)
+    env_path = os.getenv("BLUE_BLOCKS_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    return DEFAULT_BLOCKS_PATH
+
+
 def _guard_enabled() -> bool:
     return os.getenv("BLUE_GUARD_ENABLE", "1").strip().lower() not in {"0", "false", "off", "no"}
 
@@ -50,11 +59,11 @@ def _parse_expires_at_epoch(entry: dict[str, Any]) -> int | None:
     return None
 
 
-def load_blocks(blocks_path: str | Path = DEFAULT_BLOCKS_PATH) -> list[dict[str, Any]]:
+def load_blocks(blocks_path: str | Path | None = None) -> list[dict[str, Any]]:
     if not _guard_enabled():
         return []
 
-    path = Path(blocks_path)
+    path = _resolve_blocks_path(blocks_path)
     now = time.time()
     now_epoch = int(now)
 
@@ -128,7 +137,7 @@ def is_blocked(
     request: Any,
     user_id: str | None = None,
     session_id: str | None = None,
-    blocks_path: str | Path = DEFAULT_BLOCKS_PATH,
+    blocks_path: str | Path | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     if not _guard_enabled():
         return False, {}

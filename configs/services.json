@@ -1,14 +1,14 @@
 {
   "site1": {
     "base_url": "http://localhost:5001",
-    "attack_type": "idor"
+    "attack_type": "sqli"
   },
   "site2": {
     "base_url": "http://localhost:5002",
-    "attack_type": "coupon"
+    "attack_type": "idor"
   },
   "site3": {
     "base_url": "http://localhost:5003",
-    "attack_type": "race"
+    "attack_type": "business_abuse"
   }
 }

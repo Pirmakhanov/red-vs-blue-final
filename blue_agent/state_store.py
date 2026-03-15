@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,13 @@ class OffsetCursor:
 class OffsetStore:
     def __init__(self, path: str | Path | None = None):
         default_path = Path(__file__).resolve().parent / "state" / "offset.json"
-        self.path = Path(path) if path else default_path
+        env_path = os.getenv("BLUE_OFFSET_PATH", "").strip()
+        if path:
+            self.path = Path(path)
+        elif env_path:
+            self.path = Path(env_path)
+        else:
+            self.path = default_path
 
     def _load_data(self) -> dict[str, Any]:
         if not self.path.exists():

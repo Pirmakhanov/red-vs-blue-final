@@ -7,11 +7,14 @@ services:
     environment:
       SERVICE_NAME: site1
       SERVICE_VERSION: "1.0.0"
-      VULN_MODE: "1"
+      HOST: "0.0.0.0"
+      PORT: "5000"
+      SITE_LOG_PATH: /workspace/logs/run_${RUN_ID:-manual}/server_site1.log
+      BLUE_BLOCKS_PATH: /workspace/logs/run_${RUN_ID:-manual}/blocks.json
+      PYTHONUNBUFFERED: "1"
     command: >
       sh -c "pip install --no-cache-dir flask requests &&
-      python app/db_init.py &&
-      python -c 'from app.main import app; app.run(host=\"0.0.0.0\", port=5000)'"
+      python sites/site_a_sqli/app.py"
     ports:
       - "5001:5000"
     networks:
@@ -25,10 +28,14 @@ services:
     environment:
       SERVICE_NAME: site2
       SERVICE_VERSION: "1.0.0"
-      VULN_MODE: "1"
+      HOST: "0.0.0.0"
+      PORT: "5000"
+      SITE_LOG_PATH: /workspace/logs/run_${RUN_ID:-manual}/server_site2.log
+      BLUE_BLOCKS_PATH: /workspace/logs/run_${RUN_ID:-manual}/blocks.json
+      PYTHONUNBUFFERED: "1"
     command: >
       sh -c "pip install --no-cache-dir flask &&
-      python site2/app.py"
+      python sites/site_b_idor/app.py"
     ports:
       - "5002:5000"
     networks:
@@ -42,10 +49,14 @@ services:
     environment:
       SERVICE_NAME: site3
       SERVICE_VERSION: "1.0.0"
-      VULN_MODE: "1"
+      HOST: "0.0.0.0"
+      PORT: "5000"
+      SITE_LOG_PATH: /workspace/logs/run_${RUN_ID:-manual}/server_site3.log
+      BLUE_BLOCKS_PATH: /workspace/logs/run_${RUN_ID:-manual}/blocks.json
+      PYTHONUNBUFFERED: "1"
     command: >
       sh -c "pip install --no-cache-dir flask &&
-      python site3/app.py"
+      python sites/site_c_business/app.py"
     ports:
       - "5003:5000"
     networks:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,7 +23,7 @@ except ImportError:
 
 SITE_NAME = "site_a_sqli"
 SQLI_MARKER = "BLUE_FIX:SQLI_V1"
-LOG_PATH = REPO_ROOT / "logs" / "server.log"
+LOG_PATH = Path(os.getenv("SITE_LOG_PATH", str(REPO_ROOT / "logs" / "server.log")))
 LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__)
@@ -108,7 +109,9 @@ def login():
 
 def main() -> None:
     init_db()
-    app.run(host="127.0.0.1", port=5001, debug=False)
+    host = os.getenv("HOST", "0.0.0.0")
+    port = int(os.getenv("PORT", "5000"))
+    app.run(host=host, port=port, debug=False)
 
 
 init_db()

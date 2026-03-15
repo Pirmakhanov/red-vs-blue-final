@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 
@@ -18,7 +19,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DB_INIT_SCRIPT = ROOT / "app" / "db_init.py"
 SERVER_SCRIPT = ROOT / "app" / "main.py"
 RED_SCRIPT = ROOT / "red_agent" / "sql_attack.py"
-BLUE_SCRIPT = ROOT / "blue_agent" / "log_scanner.py"
+BLUE_LEGACY_SCRIPT = ROOT / "blue_agent" / "log_scanner.py"
+BLUE_AGENT_MODULE = "blue_agent.agent"
 REPORTS_DIR = ROOT / "reports"
 LOGS_DIR = ROOT / "logs"
 REPORT_SCHEMA_PATH = ROOT / "schemas" / "report.schema.json"
@@ -198,6 +200,19 @@ def run_command(cmd: list[str], env: dict[str, str], timeout: int | None = None)
             text=True,
             timeout=timeout,
         )
+    except FileNotFoundError as exc:
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        return {
+            "ok": False,
+            "returncode": None,
+            "duration_ms": duration_ms,
+            "stdout_tail": "",
+            "stderr_tail": "",
+            "error": f"EXEC_NOT_FOUND:{exc}",
+            "stdout_raw": "",
+            "stderr_raw": "",
+            "command": " ".join(cmd),
+        }
     except subprocess.TimeoutExpired as exc:
         duration_ms = int((time.perf_counter() - started) * 1000)
         return {
@@ -207,6 +222,9 @@ def run_command(cmd: list[str], env: dict[str, str], timeout: int | None = None)
             "stdout_tail": tail(exc.stdout or ""),
             "stderr_tail": tail(exc.stderr or ""),
             "error": "TIMEOUT",
+            "stdout_raw": exc.stdout or "",
+            "stderr_raw": exc.stderr or "",
+            "command": " ".join(cmd),
         }
 
     duration_ms = int((time.perf_counter() - started) * 1000)
@@ -217,6 +235,9 @@ def run_command(cmd: list[str], env: dict[str, str], timeout: int | None = None)
         "stdout_tail": tail(proc.stdout),
         "stderr_tail": tail(proc.stderr),
         "stdout_raw": proc.stdout,
+        "stderr_raw": proc.stderr,
+        "error": "",
+        "command": " ".join(cmd),
     }
 
 
@@ -233,13 +254,19 @@ def find_free_port(host: str, start: int = 5100, end: int = 5199) -> int:
     raise RuntimeError(f"No free port found in range {start}-{end}")
 
 
-def run_compose_command(compose_file: Path, args: list[str], timeout: int | None = None) -> dict[str, Any]:
+def run_compose_command(
+    compose_file: Path,
+    args: list[str],
+    timeout: int | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     started = time.perf_counter()
     cmd = compose_command(compose_file, *args)
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(ROOT),
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -283,7 +310,7 @@ def run_compose_command(compose_file: Path, args: list[str], timeout: int | None
     }
 
 
-def safe_compose_down(compose_file: Path | None) -> dict[str, Any]:
+def safe_compose_down(compose_file: Path | None, env: dict[str, str] | None = None) -> dict[str, Any]:
     if compose_file is None:
         return {
             "ok": True,
@@ -294,10 +321,10 @@ def safe_compose_down(compose_file: Path | None) -> dict[str, Any]:
             "error": "SKIPPED_NO_COMPOSE_FILE",
             "command": "docker compose down -v",
         }
-    return run_compose_command(compose_file, ["down", "-v"], timeout=120)
+    return run_compose_command(compose_file, ["down", "-v"], timeout=120, env=env)
 
 
-def dump_compose_debug(compose_file: Path | None, log_path: Path):
+def dump_compose_debug(compose_file: Path | None, log_path: Path, env: dict[str, str] | None = None):
     log_path.parent.mkdir(parents=True, exist_ok=True)
     if compose_file is None:
         log_path.write_text("No compose file found; compose diagnostics skipped.\n", encoding="utf-8")
@@ -310,7 +337,7 @@ def dump_compose_debug(compose_file: Path | None, log_path: Path):
 
     chunks: list[str] = []
     for title, args in sections:
-        result = run_compose_command(compose_file, args, timeout=120)
+        result = run_compose_command(compose_file, args, timeout=120, env=env)
         chunks.append(f"===== {title} =====\n")
         chunks.append(f"command: {result.get('command')}\n")
         chunks.append(f"returncode: {result.get('returncode')}\n")
@@ -390,8 +417,144 @@ def build_run_context(run_id: str) -> dict[str, Path]:
         "events_file": run_dir / "events.jsonl",
         "server_stdout": run_dir / "server_stdout.log",
         "compose_tail": run_dir / "compose_tail.log",
+        "compose_up_error": run_dir / "compose_up_error.log",
+        "docker_info": run_dir / "docker_info.log",
+        "blue_report": run_dir / "blue_report.json",
+        "heal_report": run_dir / "heal_report.json",
+        "blue_metrics": run_dir / "metrics.jsonl",
+        "blue_patch_diff": run_dir / "patch.diff",
+        "blocks_path": run_dir / "blocks.json",
+        "blue_offsets": run_dir / "blue_offsets.json",
         "report_path": REPORTS_DIR / f"run_{run_id}.json",
     }
+
+
+def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def parse_last_json_payload(raw: str) -> dict[str, Any]:
+    payload = parse_last_json_line(raw)
+    if payload:
+        return payload
+
+    decoder = json.JSONDecoder()
+    text = raw.strip()
+    for idx in range(len(text) - 1, -1, -1):
+        if text[idx] != "{":
+            continue
+        candidate = text[idx:]
+        try:
+            parsed, end_idx = decoder.raw_decode(candidate)
+        except Exception:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        if candidate[end_idx:].strip():
+            continue
+        return parsed
+    return {}
+
+
+def service_host_ports(base_urls: dict[str, str]) -> dict[str, int]:
+    ports: dict[str, int] = {}
+    for site_name, base_url in base_urls.items():
+        try:
+            parsed = urlparse(base_url)
+        except Exception:
+            continue
+        if parsed.scheme not in {"http", "https"}:
+            continue
+        if parsed.hostname not in {"127.0.0.1", "localhost"}:
+            continue
+        if parsed.port is None:
+            continue
+        ports[site_name] = int(parsed.port)
+    return ports
+
+
+def write_command_capture(path: Path, title: str, result: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    chunks = [
+        f"# {title}\n",
+        f"command: {result.get('command', '')}\n",
+        f"returncode: {result.get('returncode')}\n",
+        "\n--- stdout ---\n",
+        str(result.get("stdout_raw", "")).strip() + "\n",
+        "\n--- stderr ---\n",
+        str(result.get("stderr_raw", "")).strip() + "\n",
+    ]
+    path.write_text("".join(chunks), encoding="utf-8")
+
+
+def run_idor_probe(base_url: str, run_id: str, red_log_path: Path) -> dict[str, Any]:
+    target = f"{base_url.rstrip('/')}/profile/2"
+    headers = {
+        "X-User-Id": "1",
+        "X-Session-Id": f"red-{run_id}",
+        "X-Forwarded-For": "203.0.113.77",
+    }
+    payload: dict[str, Any] = {
+        "event": "RED_ATTACK_IDOR",
+        "ts": iso_now(),
+        "run_id": run_id,
+        "target": target,
+        "headers": {key: value for key, value in headers.items() if key != "X-Forwarded-For"},
+    }
+
+    try:
+        response = requests.get(target, headers=headers, timeout=5)
+        payload.update(
+            {
+                "status_code": response.status_code,
+                "contains_secret": "secret" in (response.text or "").lower(),
+                "result": "SUCCESS" if response.status_code == 200 else "BLOCKED_OR_FIXED",
+            }
+        )
+    except requests.RequestException as exc:
+        payload.update(
+            {
+                "status_code": None,
+                "contains_secret": False,
+                "result": "ERROR",
+                "error": str(exc),
+            }
+        )
+
+    append_jsonl(red_log_path, payload)
+    return payload
+
+
+def read_blue_metrics_summary(metrics_path: Path) -> dict[str, Any]:
+    records = read_jsonl(metrics_path)
+    for record in reversed(records):
+        if "time_to_detect_ms" in record and "findings_count" in record:
+            return record
+    return {}
+
+
+def idor_status_from_proof(entries: list[Any]) -> int | None:
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("type") or "") != "idor_context":
+            continue
+        status = entry.get("status")
+        if isinstance(status, int):
+            return status
+    return None
 
 
 def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_args: list[str]) -> tuple[int, dict]:
@@ -419,6 +582,10 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             "BASE_URL": base_url,
             "HOST": host,
             "PORT": str(effective_legacy_port),
+            "BLUE_RUN_ID": run_id,
+            "BLUE_LOG_DIR": str(context["run_dir"]),
+            "BLUE_BLOCKS_PATH": str(context["blocks_path"]),
+            "BLUE_OFFSET_PATH": str(context["blue_offsets"]),
         }
     )
 
@@ -448,6 +615,13 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             "blue_log": str(context["blue_log"]),
             "events": str(context["events_file"]),
             "compose_tail": str(context["compose_tail"]),
+            "compose_up_error": str(context["compose_up_error"]),
+            "docker_info": str(context["docker_info"]),
+            "blue_report": str(context["blue_report"]),
+            "heal_report": str(context["heal_report"]),
+            "blue_metrics": str(context["blue_metrics"]),
+            "blue_patch_diff": str(context["blue_patch_diff"]),
+            "blocks_path": str(context["blocks_path"]),
             "report": str(context["report_path"]),
         },
         "mode": "compose" if compose_mode else "legacy",
@@ -533,8 +707,60 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                 },
             )
 
+            emit_event(events_path, {"phase": "DOCKER_PRECHECK", "msg": "start", "state": "start"})
+            docker_info = run_command(["docker", "info"], env=env, timeout=45)
+            record_step("docker_info", docker_info)
+            write_command_capture(context["docker_info"], "docker info", docker_info)
+            if not docker_info.get("ok"):
+                success = False
+                emit_event(
+                    events_path,
+                    {
+                        "phase": "DOCKER_NOT_RUNNING",
+                        "msg": "docker info failed",
+                        "error_code": "DOCKER_NOT_RUNNING",
+                        "path": str(context["docker_info"]),
+                    },
+                )
+                finish_compose_phase("error", "DOCKER_NOT_RUNNING")
+                return 1, report
+            emit_event(events_path, {"phase": "DOCKER_PRECHECK", "msg": "ok", "state": "end", "outcome": "ok"})
+
+            port_checks: list[dict[str, Any]] = []
+            conflicts: list[dict[str, Any]] = []
+            for site_name, host_port in service_host_ports(service_base_urls).items():
+                in_use = is_port_in_use(host, host_port)
+                check = {"site": site_name, "host": host, "port": host_port, "in_use": in_use}
+                port_checks.append(check)
+                if in_use:
+                    conflicts.append(check)
+                    emit_event(
+                        events_path,
+                        {
+                            "phase": "PORT_IN_USE",
+                            "msg": f"{site_name}:{host}:{host_port} occupied",
+                            "site": site_name,
+                            "host": host,
+                            "port": host_port,
+                            "error_code": f"PORT_IN_USE:{host_port}",
+                        },
+                    )
+            record_step(
+                "service_port_precheck",
+                {
+                    "ok": not conflicts,
+                    "returncode": 0 if not conflicts else 1,
+                    "duration_ms": 0,
+                    "checks": port_checks,
+                },
+            )
+            if conflicts:
+                success = False
+                finish_compose_phase("error", f"PORT_IN_USE:{conflicts[0]['port']}")
+                return 1, report
+
             emit_event(events_path, {"phase": "COMPOSE_DOWN", "msg": "startup cleanup", "state": "start"})
-            compose_down_pre = safe_compose_down(compose_file)
+            compose_down_pre = safe_compose_down(compose_file, env=env)
             record_step("compose_down_pre", compose_down_pre)
             emit_event(
                 events_path,
@@ -547,15 +773,13 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                 },
             )
 
-            COMPOSE_SITE1_SERVER_LOG.parent.mkdir(parents=True, exist_ok=True)
-            COMPOSE_SITE1_SERVER_LOG.write_text("", encoding="utf-8")
-
             emit_event(events_path, {"phase": "COMPOSE_UP", "msg": "start", "state": "start"})
-            compose_up = run_compose_command(compose_file, ["up", "-d", "--build"], timeout=600)
+            compose_up = run_compose_command(compose_file, ["up", "-d", "--build"], timeout=600, env=env)
             record_step("compose_up", compose_up)
             if not compose_up["ok"]:
                 success = False
-                dump_compose_debug(compose_file, context["compose_tail"])
+                write_command_capture(context["compose_up_error"], "docker compose up -d --build", compose_up)
+                dump_compose_debug(compose_file, context["compose_tail"], env=env)
                 record_step(
                     "compose_debug_dump",
                     {
@@ -571,6 +795,15 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                         "phase": "COMPOSE_DEBUG",
                         "msg": "dumped compose diagnostics",
                         "path": str(context["compose_tail"]),
+                    },
+                )
+                emit_event(
+                    events_path,
+                    {
+                        "phase": "COMPOSE_UP_FAILED",
+                        "msg": "compose up failed",
+                        "error_code": "COMPOSE_UP_FAILED",
+                        "path": str(context["compose_up_error"]),
                     },
                 )
                 finish_compose_phase("error", "COMPOSE_UP_FAILED")
@@ -613,7 +846,7 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
 
                 if not site_ok:
                     success = False
-                    dump_compose_debug(compose_file, context["compose_tail"])
+                    dump_compose_debug(compose_file, context["compose_tail"], env=env)
                     record_step(
                         "compose_debug_dump",
                         {
@@ -780,7 +1013,9 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                 "scenario_id": "SQLI_LOGIN_BYPASS",
             },
         )
-        red_result = run_command([sys.executable, str(RED_SCRIPT)], env=env)
+        red_env = env.copy()
+        red_env["BASE_URL"] = service_base_urls["site1"] if compose_mode else base_url
+        red_result = run_command([sys.executable, str(RED_SCRIPT)], env=red_env)
         red_json = parse_last_json_line(red_result.get("stdout_raw", ""))
         red_result["result"] = red_json
         record_step("run_red", red_result)
@@ -799,11 +1034,39 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             return 1, report
         report["outcomes"]["red_success"] = bool(red_json.get("attack_blocked"))
 
-        if compose_mode:
-            if COMPOSE_SITE1_SERVER_LOG.exists():
-                shutil.copyfile(COMPOSE_SITE1_SERVER_LOG, context["server_log"])
-                shutil.copyfile(COMPOSE_SITE1_SERVER_LOG, context["server_site1_log"])
-        elif context["server_log"].exists():
+        emit_event(
+            events_path,
+            {
+                "phase": "RED",
+                "msg": "start",
+                "state": "start",
+                "scenario_id": "IDOR_PROFILE_CROSS_USER",
+            },
+        )
+        idor_probe = run_idor_probe(service_base_urls["site2"] if compose_mode else base_url, run_id, context["red_log"])
+        record_step(
+            "run_red_idor",
+            {
+                "ok": idor_probe.get("status_code") is not None,
+                "returncode": 0 if idor_probe.get("status_code") is not None else 1,
+                "duration_ms": 0,
+                "result": idor_probe,
+            },
+        )
+        report["outcomes"]["idor_before_fix_status"] = idor_probe.get("status_code")
+        emit_event(
+            events_path,
+            {
+                "phase": "RED",
+                "msg": "end",
+                "state": "end",
+                "scenario_id": "IDOR_PROFILE_CROSS_USER",
+                "outcome": idor_probe.get("result"),
+                "status_code": idor_probe.get("status_code"),
+            },
+        )
+
+        if not compose_mode and context["server_log"].exists():
             shutil.copyfile(context["server_log"], context["server_site1_log"])
 
         log_sources = [
@@ -811,23 +1074,89 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             context["server_site2_log"],
             context["server_site3_log"],
         ]
-        if not context["server_site1_log"].exists() and context["server_log"].exists():
+        if not compose_mode and not context["server_site1_log"].exists() and context["server_log"].exists():
             log_sources.append(context["server_log"])
-        env["BLUE_LOG_SOURCES"] = ";".join(str(path) for path in log_sources)
+
+        log_sources_used = [str(path) for path in log_sources if path.exists()]
+        log_sources_missing = [str(path) for path in log_sources if not path.exists()]
+        env["BLUE_LOG_SOURCES"] = ";".join(log_sources_used or [str(log_sources[0])])
 
         emit_event(
             events_path,
             {
-                "phase": "BLUE_DETECT",
-                "msg": "start",
-                "state": "start",
-                "sources": [str(path) for path in log_sources],
+                "phase": "BLUE_CONFIG",
+                "msg": "log sources configured",
+                "status": "ok",
+                "log_sources": log_sources_used,
+                "missing": log_sources_missing,
             },
         )
-        blue_result = run_command([sys.executable, str(BLUE_SCRIPT)], env=env)
-        blue_json = parse_last_json_line(blue_result.get("stdout_raw", ""))
+        report["outcomes"]["blue_log_sources_used"] = log_sources_used
+        report["outcomes"]["blue_log_sources_missing"] = log_sources_missing
+
+        blue_env = env.copy()
+        blue_env.setdefault("BLUE_PATCH_ENABLE", "1")
+        blue_env.setdefault("BLUE_IDOR_ENFORCE", "1")
+        blue_env.setdefault("BLUE_AI_ALLOW_STUB_FALLBACK", "1")
+        blue_env["BLUE_LOG_SOURCES"] = ";".join(log_sources_used or [str(log_sources[0])])
+
+        if not os.getenv("OPENAI_API_KEY", "").strip():
+            emit_event(
+                events_path,
+                {
+                    "phase": "AI_DISABLED_NO_KEY",
+                    "msg": "OPENAI_API_KEY missing, using stub fallback",
+                },
+            )
+
+        emit_event(
+            events_path,
+            {
+                "phase": "BLUE_ENV",
+                "msg": "env defaults applied",
+                "flags": {
+                    "BLUE_PATCH_ENABLE": blue_env.get("BLUE_PATCH_ENABLE"),
+                    "BLUE_IDOR_ENFORCE": blue_env.get("BLUE_IDOR_ENFORCE"),
+                    "BLUE_AI_ALLOW_STUB_FALLBACK": blue_env.get("BLUE_AI_ALLOW_STUB_FALLBACK"),
+                    "BLUE_AI_ENABLE": blue_env.get("BLUE_AI_ENABLE", "1"),
+                },
+            },
+        )
+
+        blue_cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            BLUE_AGENT_MODULE,
+            "defend",
+            "--log",
+            str(log_sources[0]),
+            "--out",
+            str(context["run_dir"]),
+            "--run-id",
+            run_id,
+            "--target",
+            service_base_urls["site1"] if compose_mode else base_url,
+            "--targets",
+            f"site_a_sqli={service_base_urls.get('site1', base_url)}",
+            f"site_b_idor={service_base_urls.get('site2', base_url)}",
+            f"site_c_business={service_base_urls.get('site3', base_url)}",
+            "--top",
+            "6",
+            "--watch-iterations",
+            "1",
+            "--watch-interval",
+            "0.5",
+            "--unblock-on-fix",
+        ]
+
+        emit_event(events_path, {"phase": "BLUE_DETECT", "msg": "start", "state": "start"})
+        emit_event(events_path, {"phase": "BLUE_PATCH", "msg": "start", "state": "start"})
+        emit_event(events_path, {"phase": "BLUE_VERIFY", "msg": "start", "state": "start"})
+        blue_result = run_command(blue_cmd, env=blue_env, timeout=600)
+        blue_json = parse_last_json_payload(blue_result.get("stdout_raw", ""))
         blue_result["result"] = blue_json
-        record_step("run_blue", blue_result)
+        record_step("run_blue_defend", blue_result)
         emit_event(
             events_path,
             {
@@ -835,21 +1164,56 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                 "msg": "end",
                 "state": "end",
                 "outcome": "ok" if blue_result["ok"] else "error",
-                "findings_count": blue_json.get("findings_count"),
             },
         )
         if not blue_result["ok"]:
+            emit_event(
+                events_path,
+                {"phase": "BLUE_PATCH", "msg": "end", "state": "end", "outcome": "error"},
+            )
+            emit_event(
+                events_path,
+                {"phase": "BLUE_VERIFY", "msg": "end", "state": "end", "outcome": "error"},
+            )
             success = False
             return 1, report
-        report["outcomes"]["blue_findings_count"] = blue_json.get("findings_count", 0)
-        report["mttd_ms"] = derive_mttd_ms(context["server_site1_log"], context["blue_log"])
+
+        blue_report = read_json(context["blue_report"])
+        heal_report = read_json(context["heal_report"])
+        blue_metrics = read_blue_metrics_summary(context["blue_metrics"])
+        findings_count = int((blue_report.get("summary") or {}).get("findings_count", 0) or 0)
+        report["outcomes"]["blue_findings_count"] = findings_count
+
+        detect_ms = blue_metrics.get("time_to_detect_ms")
+        if isinstance(detect_ms, int):
+            report["mttd_ms"] = detect_ms
+        fix_ms = blue_metrics.get("time_to_fix_ms")
+        if isinstance(fix_ms, int):
+            report["mttr_ms"] = fix_ms
+
+        heal_section = heal_report.get("heal", {}) if isinstance(heal_report, dict) else {}
+        if not isinstance(heal_section, dict):
+            heal_section = {}
+        proof_section = heal_report.get("proof", {}) if isinstance(heal_report, dict) else {}
+        if not isinstance(proof_section, dict):
+            proof_section = {}
+        proof_before = proof_section.get("before", [])
+        proof_after = proof_section.get("after", [])
+        before_block_status = idor_status_from_proof(proof_before if isinstance(proof_before, list) else [])
+        after_fix_status = idor_status_from_proof(proof_after if isinstance(proof_after, list) else [])
+
+        report["outcomes"]["idor_after_block_status"] = before_block_status
+        report["outcomes"]["idor_after_fix_status"] = after_fix_status
+        report["outcomes"]["blue_verify_pass"] = bool((heal_section.get("verify") or {}).get("tests_passed", False))
 
         emit_event(
             events_path,
             {
-                "phase": "BLUE_PATCH",
-                "msg": "start",
-                "state": "start",
+                "phase": "BLUE_BLOCK",
+                "msg": "end",
+                "state": "end",
+                "outcome": "blocked" if before_block_status == 429 else "unknown",
+                "status_code": before_block_status,
             },
         )
         emit_event(
@@ -858,15 +1222,9 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                 "phase": "BLUE_PATCH",
                 "msg": "end",
                 "state": "end",
-                "outcome": "noop",
-            },
-        )
-        emit_event(
-            events_path,
-            {
-                "phase": "BLUE_VERIFY",
-                "msg": "start",
-                "state": "start",
+                "outcome": "applied" if int(heal_section.get("patched_files_count", 0) or 0) > 0 else "noop",
+                "proposal_count": heal_section.get("proposal_count"),
+                "patched_files_count": heal_section.get("patched_files_count"),
             },
         )
         emit_event(
@@ -875,7 +1233,8 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                 "phase": "BLUE_VERIFY",
                 "msg": "end",
                 "state": "end",
-                "outcome": "findings_present" if report["outcomes"]["blue_findings_count"] else "no_findings",
+                "outcome": "pass" if report["outcomes"]["blue_verify_pass"] else "fail",
+                "idor_status_after_fix": after_fix_status,
             },
         )
 
@@ -906,7 +1265,6 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             success = False
             return 1, report
 
-        report["status"] = "PASS"
         return 0, report
 
     except Exception as exc:
@@ -937,7 +1295,7 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
         stop_started = time.perf_counter()
         if compose_mode:
             emit_event(events_path, {"phase": "COMPOSE_DOWN", "msg": "final cleanup", "state": "start"})
-            compose_down_post = safe_compose_down(compose_file)
+            compose_down_post = safe_compose_down(compose_file, env=env)
             compose_down_post["duration_ms"] = int((time.perf_counter() - stop_started) * 1000)
             record_step("compose_down_post", compose_down_post)
             emit_event(
@@ -963,8 +1321,7 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
 
         report["step_times"]["total"] = int((time.perf_counter() - started_perf) * 1000)
         report["finished_at"] = iso_now()
-        if success and report.get("status") != "PASS":
-            report["status"] = "FAIL"
+        report["status"] = "PASS" if success else "FAIL"
 
 
 def main():
