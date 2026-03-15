@@ -6,6 +6,7 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_SERVER_LOG = BASE_DIR / "logs" / "server.jsonl"
+LEGACY_SERVER_LOG = BASE_DIR / "logs" / "server.log"
 DEFAULT_BLUE_LOG = BASE_DIR / "logs" / "blue.jsonl"
 FINDING_SCHEMA_PATH = BASE_DIR / "schemas" / "finding.schema.json"
 SCHEMA_VERSION = "1.0.0"
@@ -19,6 +20,44 @@ def resolve_server_log_path(path: str | Path | None = None) -> Path:
     if path:
         return Path(path)
     return Path(os.getenv("SERVER_LOG", str(DEFAULT_SERVER_LOG)))
+
+
+def _split_log_sources(raw: str) -> list[Path]:
+    sources: list[Path] = []
+    for chunk in raw.replace("\n", ";").split(";"):
+        candidate = chunk.strip()
+        if candidate:
+            sources.append(Path(candidate))
+    return sources
+
+
+def resolve_server_log_paths(path: str | Path | list[str | Path] | tuple[str | Path, ...] | None = None) -> list[Path]:
+    if isinstance(path, (list, tuple)):
+        return [Path(item) for item in path]
+
+    if isinstance(path, (str, Path)):
+        raw_path = str(path)
+        if ";" in raw_path or "\n" in raw_path:
+            return _split_log_sources(raw_path)
+        return [Path(raw_path)]
+
+    env_sources = os.getenv("BLUE_LOG_SOURCES", "").strip()
+    if env_sources:
+        parsed_sources = _split_log_sources(env_sources)
+        if parsed_sources:
+            return parsed_sources
+
+    env_server_log = os.getenv("SERVER_LOG", "").strip()
+    if env_server_log:
+        return [Path(env_server_log)]
+
+    if DEFAULT_SERVER_LOG.exists():
+        return [DEFAULT_SERVER_LOG]
+
+    if LEGACY_SERVER_LOG.exists():
+        return [LEGACY_SERVER_LOG]
+
+    return [DEFAULT_SERVER_LOG, LEGACY_SERVER_LOG]
 
 
 def resolve_blue_log_path(path: str | Path | None = None) -> Path:
@@ -237,11 +276,29 @@ def build_finding(event: dict) -> dict | None:
     return None
 
 
-def scan_log(server_log_path: str | Path | None = None, blue_log_path: str | Path | None = None) -> list[dict]:
-    server_log = resolve_server_log_path(server_log_path)
+def scan_log(
+    server_log_path: str | Path | list[str | Path] | tuple[str | Path, ...] | None = None,
+    blue_log_path: str | Path | None = None,
+) -> list[dict]:
+    server_logs = resolve_server_log_paths(server_log_path)
     blue_log = resolve_blue_log_path(blue_log_path)
 
-    events, malformed_lines = read_jsonl(server_log)
+    events: list[dict] = []
+    malformed_lines = 0
+    seen_paths: set[str] = set()
+    ordered_sources: list[Path] = []
+
+    for source in server_logs:
+        source_key = str(source)
+        if source_key in seen_paths:
+            continue
+        seen_paths.add(source_key)
+        ordered_sources.append(source)
+        source_events, source_malformed = read_jsonl(source)
+        events.extend(source_events)
+        malformed_lines += source_malformed
+
+    events.sort(key=lambda item: str(item.get("ts", "")))
     findings = [finding for finding in (build_finding(event) for event in events) if finding]
 
     for finding in findings:
@@ -259,7 +316,7 @@ def scan_log(server_log_path: str | Path | None = None, blue_log_path: str | Pat
             "username": None,
             "result": "DONE",
             "reason": "SCAN_COMPLETE",
-            "source": str(server_log),
+            "sources": [str(path) for path in ordered_sources],
             "total_events": len(events),
             "malformed_lines": malformed_lines,
             "findings_count": len(findings),

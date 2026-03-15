@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -21,6 +22,7 @@ BLUE_SCRIPT = ROOT / "blue_agent" / "log_scanner.py"
 REPORTS_DIR = ROOT / "reports"
 LOGS_DIR = ROOT / "logs"
 REPORT_SCHEMA_PATH = ROOT / "schemas" / "report.schema.json"
+SERVICES_CONFIG_PATH = ROOT / "configs" / "services.json"
 
 
 def iso_now() -> str:
@@ -71,6 +73,61 @@ def read_jsonl(path: Path) -> list[dict]:
         if isinstance(payload, dict):
             result.append(payload)
     return result
+
+
+def emit_event(events_path: Path, payload: dict[str, Any]):
+    event_payload = dict(payload)
+    event_payload.setdefault("ts", iso_now())
+
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+    with events_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(event_payload, ensure_ascii=False) + "\n")
+        handle.flush()
+
+    phase = str(event_payload.get("phase") or "EVENT")
+    message = str(event_payload.get("msg") or phase)
+    print(f"[{phase}] {message}", flush=True)
+
+
+def load_health_targets(host: str, port: int) -> list[tuple[str, str]]:
+    targets: list[tuple[str, str]] = [("site1", f"http://{host}:{port}/health")]
+
+    default_sites = {
+        "site2": "http://localhost:5002/health",
+        "site3": "http://localhost:5003/health",
+    }
+
+    payload: dict[str, Any] = {}
+    if SERVICES_CONFIG_PATH.exists():
+        try:
+            loaded = json.loads(SERVICES_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                payload = loaded
+        except json.JSONDecodeError:
+            payload = {}
+
+    for site_name in ("site2", "site3"):
+        configured_url = None
+        site_item = payload.get(site_name)
+        if isinstance(site_item, dict):
+            base_url = site_item.get("base_url")
+            if isinstance(base_url, str) and base_url.strip():
+                configured_url = base_url.rstrip("/") + "/health"
+        targets.append((site_name, configured_url or default_sites[site_name]))
+    return targets
+
+
+def probe_health_once(url: str) -> tuple[bool, int, str]:
+    started = time.perf_counter()
+    try:
+        response = requests.get(url, timeout=2)
+    except requests.RequestException as exc:
+        return False, int((time.perf_counter() - started) * 1000), str(exc)
+
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    if response.status_code == 200:
+        return True, latency_ms, ""
+    return False, latency_ms, f"HTTP_{response.status_code}"
 
 
 def validate_report_payload(payload: dict, schema_path: Path):
@@ -197,8 +254,12 @@ def build_run_context(run_id: str) -> dict[str, Path]:
         "run_dir": run_dir,
         "db_path": run_dir / "users.db",
         "server_log": run_dir / "server.jsonl",
+        "server_site1_log": run_dir / "server_site1.log",
+        "server_site2_log": run_dir / "server_site2.log",
+        "server_site3_log": run_dir / "server_site3.log",
         "red_log": run_dir / "red.jsonl",
         "blue_log": run_dir / "blue.jsonl",
+        "events_file": run_dir / "events.jsonl",
         "server_stdout": run_dir / "server_stdout.log",
         "report_path": REPORTS_DIR / f"run_{run_id}.json",
     }
@@ -208,8 +269,10 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
     started_at = iso_now()
     started_perf = time.perf_counter()
     context = build_run_context(run_id)
+    events_path = context["events_file"]
     base_url = f"http://{host}:{port}"
     health_url = f"{base_url}/health"
+    health_targets = load_health_targets(host, port)
 
     env = os.environ.copy()
     env.update(
@@ -244,21 +307,63 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             "run_dir": str(context["run_dir"]),
             "db_path": str(context["db_path"]),
             "server_log": str(context["server_log"]),
+            "server_site1_log": str(context["server_site1_log"]),
+            "server_site2_log": str(context["server_site2_log"]),
+            "server_site3_log": str(context["server_site3_log"]),
             "red_log": str(context["red_log"]),
             "blue_log": str(context["blue_log"]),
+            "events": str(context["events_file"]),
             "report": str(context["report_path"]),
         },
     }
 
+    emit_event(
+        events_path,
+        {
+            "phase": "RUN_START",
+            "msg": f"run_id={run_id}",
+            "run_id": run_id,
+            "log_dir": str(context["run_dir"]),
+            "events_path": str(events_path),
+            "report_path_expected": str(context["report_path"]),
+        },
+    )
+
     server_proc: subprocess.Popen | None = None
     server_stdout_handle = None
     success = True
+    compose_phase_done = False
 
     def record_step(step_name: str, payload: dict[str, Any]):
         report["step_times"][step_name] = payload.get("duration_ms")
         report["steps"][step_name] = payload
 
+    def finish_compose_phase(outcome: str, error: str = ""):
+        nonlocal compose_phase_done
+        if compose_phase_done:
+            return
+        emit_event(
+            events_path,
+            {
+                "phase": "COMPOSE_UP",
+                "msg": f"end ({outcome})",
+                "state": "end",
+                "outcome": outcome,
+                "error": error,
+            },
+        )
+        compose_phase_done = True
+
     try:
+        emit_event(
+            events_path,
+            {
+                "phase": "COMPOSE_UP",
+                "msg": "start",
+                "state": "start",
+            },
+        )
+
         port_precheck = {
             "ok": not is_port_open(host, port),
             "returncode": 0,
@@ -273,12 +378,14 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
         record_step("precheck_port", port_precheck)
         if not port_precheck["ok"]:
             success = False
+            finish_compose_phase("error", port_precheck["error"])
             return 1, report
 
         init_result = run_command([sys.executable, str(DB_INIT_SCRIPT)], env=env)
         record_step("init_db", init_result)
         if not init_result["ok"]:
             success = False
+            finish_compose_phase("error", "INIT_DB_FAILED")
             return 1, report
 
         started = time.perf_counter()
@@ -301,6 +408,16 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             },
         )
 
+        emit_event(
+            events_path,
+            {
+                "phase": "HEALTH_CHECK",
+                "msg": "site1 start",
+                "site": "site1",
+                "url": health_url,
+                "state": "start",
+            },
+        )
         health_ok, health_ms, health_error = wait_health(health_url, timeout_sec=health_timeout, server_proc=server_proc)
         health_payload = {
             "ok": health_ok,
@@ -310,33 +427,197 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             "error": health_error,
         }
         record_step("wait_health", health_payload)
+        emit_event(
+            events_path,
+            {
+                "phase": "HEALTH_CHECK",
+                "msg": "site1 ok" if health_ok else "site1 error",
+                "site": "site1",
+                "url": health_url,
+                "state": "end",
+                "ok": health_ok,
+                "latency_ms": health_ms,
+                "error": health_error,
+            },
+        )
         if not health_ok:
             success = False
+            finish_compose_phase("error", health_error or "HEALTH_CHECK_FAILED")
             return 1, report
 
+        health_checks: list[dict[str, Any]] = [
+            {
+                "site": "site1",
+                "url": health_url,
+                "ok": health_ok,
+                "latency_ms": health_ms,
+                "error": health_error,
+            }
+        ]
+        for site_name, site_health_url in health_targets:
+            if site_name == "site1":
+                continue
+            site_ok, site_latency_ms, site_error = probe_health_once(site_health_url)
+            check_payload = {
+                "site": site_name,
+                "url": site_health_url,
+                "ok": site_ok,
+                "latency_ms": site_latency_ms,
+                "error": site_error,
+            }
+            health_checks.append(check_payload)
+            emit_event(
+                events_path,
+                {
+                    "phase": "HEALTH_CHECK",
+                    "msg": f"{site_name} ok" if site_ok else f"{site_name} error",
+                    "site": site_name,
+                    "url": site_health_url,
+                    "state": "end",
+                    "ok": site_ok,
+                    "latency_ms": site_latency_ms,
+                    "error": site_error,
+                },
+            )
+
+        record_step(
+            "health_checks",
+            {
+                "ok": True,
+                "returncode": 0,
+                "duration_ms": sum(int(item.get("latency_ms", 0)) for item in health_checks),
+                "checks": health_checks,
+            },
+        )
+        finish_compose_phase("ok")
+
+        emit_event(
+            events_path,
+            {
+                "phase": "RED",
+                "msg": "start",
+                "state": "start",
+                "scenario_id": "SQLI_LOGIN_BYPASS",
+            },
+        )
         red_result = run_command([sys.executable, str(RED_SCRIPT)], env=env)
         red_json = parse_last_json_line(red_result.get("stdout_raw", ""))
         red_result["result"] = red_json
         record_step("run_red", red_result)
+        emit_event(
+            events_path,
+            {
+                "phase": "RED",
+                "msg": "end",
+                "state": "end",
+                "scenario_id": "SQLI_LOGIN_BYPASS",
+                "outcome": red_json.get("result") or ("OK" if red_result["ok"] else "ERROR"),
+            },
+        )
         if not red_result["ok"]:
             success = False
             return 1, report
         report["outcomes"]["red_success"] = bool(red_json.get("attack_blocked"))
 
+        if context["server_log"].exists():
+            shutil.copyfile(context["server_log"], context["server_site1_log"])
+
+        log_sources = [
+            context["server_site1_log"],
+            context["server_site2_log"],
+            context["server_site3_log"],
+        ]
+        if not context["server_site1_log"].exists() and context["server_log"].exists():
+            log_sources.append(context["server_log"])
+        env["BLUE_LOG_SOURCES"] = ";".join(str(path) for path in log_sources)
+
+        emit_event(
+            events_path,
+            {
+                "phase": "BLUE_DETECT",
+                "msg": "start",
+                "state": "start",
+                "sources": [str(path) for path in log_sources],
+            },
+        )
         blue_result = run_command([sys.executable, str(BLUE_SCRIPT)], env=env)
         blue_json = parse_last_json_line(blue_result.get("stdout_raw", ""))
         blue_result["result"] = blue_json
         record_step("run_blue", blue_result)
+        emit_event(
+            events_path,
+            {
+                "phase": "BLUE_DETECT",
+                "msg": "end",
+                "state": "end",
+                "outcome": "ok" if blue_result["ok"] else "error",
+                "findings_count": blue_json.get("findings_count"),
+            },
+        )
         if not blue_result["ok"]:
             success = False
             return 1, report
         report["outcomes"]["blue_findings_count"] = blue_json.get("findings_count", 0)
         report["mttd_ms"] = derive_mttd_ms(context["server_log"], context["blue_log"])
 
+        emit_event(
+            events_path,
+            {
+                "phase": "BLUE_PATCH",
+                "msg": "start",
+                "state": "start",
+            },
+        )
+        emit_event(
+            events_path,
+            {
+                "phase": "BLUE_PATCH",
+                "msg": "end",
+                "state": "end",
+                "outcome": "noop",
+            },
+        )
+        emit_event(
+            events_path,
+            {
+                "phase": "BLUE_VERIFY",
+                "msg": "start",
+                "state": "start",
+            },
+        )
+        emit_event(
+            events_path,
+            {
+                "phase": "BLUE_VERIFY",
+                "msg": "end",
+                "state": "end",
+                "outcome": "findings_present" if report["outcomes"]["blue_findings_count"] else "no_findings",
+            },
+        )
+
         pytest_cmd = [sys.executable, "-m", "pytest", *pytest_args]
+        emit_event(
+            events_path,
+            {
+                "phase": "TESTS",
+                "msg": "start",
+                "state": "start",
+                "command": " ".join(pytest_cmd),
+            },
+        )
         pytest_result = run_command(pytest_cmd, env=env)
         record_step("run_pytest", pytest_result)
         report["outcomes"]["pytest_pass"] = bool(pytest_result["ok"])
+        emit_event(
+            events_path,
+            {
+                "phase": "TESTS",
+                "msg": "end",
+                "state": "end",
+                "outcome": "pass" if pytest_result["ok"] else "fail",
+                "returncode": pytest_result.get("returncode"),
+            },
+        )
         if not pytest_result["ok"]:
             success = False
             return 1, report
@@ -355,9 +636,20 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                 "error": str(exc),
             },
         )
+        emit_event(
+            events_path,
+            {
+                "phase": "PIPELINE_EXCEPTION",
+                "msg": str(exc),
+                "error": str(exc),
+            },
+        )
         return 1, report
 
     finally:
+        if not compose_phase_done:
+            finish_compose_phase("error", "ABORTED")
+
         stop_started = time.perf_counter()
         stop_server_gracefully(server_proc)
         if server_stdout_handle:
@@ -408,6 +700,26 @@ def main():
         exit_code = 1
 
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    events_path = Path(report["paths"].get("events", LOGS_DIR / f"run_{run_id}" / "events.jsonl"))
+    emit_event(
+        events_path,
+        {
+            "phase": "REPORT",
+            "msg": "written",
+            "path": str(report_path),
+            "status": report.get("status"),
+        },
+    )
+    emit_event(
+        events_path,
+        {
+            "phase": "RUN_END",
+            "msg": "finished",
+            "run_id": run_id,
+            "status": report.get("status"),
+            "exit_code": exit_code,
+        },
+    )
 
     summary = {
         "schema_version": SCHEMA_VERSION,
