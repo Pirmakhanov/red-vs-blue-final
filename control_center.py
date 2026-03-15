@@ -75,6 +75,39 @@ def parse_last_json_line(lines: list[str]) -> dict[str, Any]:
     return {}
 
 
+def make_output_field() -> ft.TextField:
+    kwargs = {
+        "value": "",
+        "multiline": True,
+        "read_only": True,
+        "expand": True,
+        "border_color": "#243244",
+        "text_style": ft.TextStyle(font_family="Consolas", size=12, color="#E6EAF0"),
+        "bgcolor": "#0F172A",
+    }
+    try:
+        return ft.TextField(selectable=True, **kwargs)
+    except TypeError:
+        return ft.TextField(**kwargs)
+
+
+def scroll_to_end_safe(control: Any):
+    scroll_to_end = getattr(control, "scroll_to_end", None)
+    if callable(scroll_to_end):
+        try:
+            scroll_to_end()
+            return
+        except Exception:
+            pass
+
+    scroll_to = getattr(control, "scroll_to", None)
+    if callable(scroll_to):
+        try:
+            scroll_to(offset=-1, duration=0)
+        except Exception:
+            pass
+
+
 def format_action(event: dict[str, Any]) -> str:
     phase = str(event.get("phase") or event.get("event") or "EVENT")
     state = event.get("state")
@@ -221,24 +254,54 @@ def main(page: ft.Page):
     status = ft.Text(value="READY", color="#81C784", size=14)
     result_info = ft.Text(value="", color="#E6EAF0", size=13)
 
-    console_view = ft.ListView(expand=True, spacing=2, auto_scroll=True)
-    actions_view = ft.ListView(expand=True, spacing=2, auto_scroll=True)
+    buffers = {"console_text": "", "actions_text": ""}
+    console_view = make_output_field()
+    actions_view = make_output_field()
 
     open_report_button = make_button("Open report", I("DESCRIPTION"), lambda e: open_report())
     open_folder_button = make_button("Open run folder", I("FOLDER_OPEN"), lambda e: open_run_folder())
+    copy_actions_button = make_button("Copy actions", I("CONTENT_COPY"), lambda e: copy_actions())
+    copy_console_button = make_button("Copy console", I("CONTENT_COPY"), lambda e: copy_console())
     open_report_button.disabled = True
     open_folder_button.disabled = True
 
+    def show_snack(message: str):
+        snack = ft.SnackBar(content=ft.Text(message))
+        show_snack_bar = getattr(page, "show_snack_bar", None)
+        if callable(show_snack_bar):
+            show_snack_bar(snack)
+            return
+        page.snack_bar = snack
+        page.snack_bar.open = True
+        page.update()
+
+    def copy_text(value: str, copied_label: str):
+        page.set_clipboard(value)
+        if value.strip():
+            show_snack(f"{copied_label} copied")
+        else:
+            show_snack("Nothing to copy")
+
+    def copy_actions():
+        copy_text(buffers["actions_text"], "Actions")
+
+    def copy_console():
+        copy_text(buffers["console_text"], "Console")
+
     def append_console(line: str):
-        console_view.controls.append(ft.Text(line, size=12, color="#E6EAF0", font_family="Consolas"))
-        if len(console_view.controls) > 600:
-            console_view.controls = console_view.controls[-600:]
+        if buffers["console_text"]:
+            buffers["console_text"] += "\n"
+        buffers["console_text"] += line
+        console_view.value = buffers["console_text"]
+        scroll_to_end_safe(console_view)
 
     def append_action(payload: dict[str, Any]):
         text = format_action(payload)
-        actions_view.controls.append(ft.Text(text, size=12, color="#9CC4FF", font_family="Consolas"))
-        if len(actions_view.controls) > 400:
-            actions_view.controls = actions_view.controls[-400:]
+        if buffers["actions_text"]:
+            buffers["actions_text"] += "\n"
+        buffers["actions_text"] += text
+        actions_view.value = buffers["actions_text"]
+        scroll_to_end_safe(actions_view)
 
     def set_status(text: str, color: str):
         status.value = text
@@ -381,6 +444,10 @@ def main(page: ft.Page):
         run_button.disabled = True
         open_report_button.disabled = True
         open_folder_button.disabled = True
+        buffers["console_text"] = ""
+        buffers["actions_text"] = ""
+        console_view.value = ""
+        actions_view.value = ""
         state["report_path"] = None
         state["run_id"] = run_id
         state["run_dir"] = str(ROOT / "logs" / f"run_{run_id}")
@@ -417,6 +484,22 @@ def main(page: ft.Page):
     run_button = make_button("RUN ALL", I("ROCKET_LAUNCH"), lambda e: launch(do_run_all(e)))
 
     action_buttons = ft.Row([run_button, open_report_button, open_folder_button], spacing=10, wrap=True)
+    actions_header = ft.Row(
+        [
+            ft.Text("Actions", size=14, weight=ft.FontWeight.W_600, color="#64B5F6"),
+            ft.Container(expand=True),
+            copy_actions_button,
+        ],
+        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+    )
+    console_header = ft.Row(
+        [
+            ft.Text("Console", size=14, weight=ft.FontWeight.W_600, color="#64B5F6"),
+            ft.Container(expand=True),
+            copy_console_button,
+        ],
+        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+    )
 
     page.add(
         ft.Column(
@@ -426,9 +509,9 @@ def main(page: ft.Page):
                 pytest_args_input,
                 action_buttons,
                 result_info,
-                ft.Text("Actions", size=14, weight=ft.FontWeight.W_600, color="#64B5F6"),
+                actions_header,
                 ft.Container(content=actions_view, height=200, padding=8, border_radius=12, bgcolor="#0F172A"),
-                ft.Text("Console", size=14, weight=ft.FontWeight.W_600, color="#64B5F6"),
+                console_header,
                 ft.Container(content=console_view, expand=True, padding=8, border_radius=12, bgcolor="#0F172A"),
             ],
             expand=True,
