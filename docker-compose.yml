@@ -1,0 +1,70 @@
+services:
+  site1:
+    image: python:3.11-slim
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    environment:
+      SERVICE_NAME: site1
+      SERVICE_VERSION: "1.0.0"
+      VULN_MODE: "1"
+    command: >
+      sh -c "pip install --no-cache-dir flask requests &&
+      python app/db_init.py &&
+      python -c 'from app.main import app; app.run(host=\"0.0.0.0\", port=5000)'"
+    ports:
+      - "5001:5000"
+    networks:
+      - simulation
+
+  site2:
+    image: python:3.11-slim
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    environment:
+      SERVICE_NAME: site2
+      SERVICE_VERSION: "1.0.0"
+      VULN_MODE: "1"
+    command: >
+      sh -c "pip install --no-cache-dir flask &&
+      python site2/app.py"
+    ports:
+      - "5002:5000"
+    networks:
+      - simulation
+
+  site3:
+    image: python:3.11-slim
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    environment:
+      SERVICE_NAME: site3
+      SERVICE_VERSION: "1.0.0"
+      VULN_MODE: "1"
+    command: >
+      sh -c "pip install --no-cache-dir flask &&
+      python site3/app.py"
+    ports:
+      - "5003:5000"
+    networks:
+      - simulation
+
+  metrics:
+    image: python:3.11-slim
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    environment:
+      METRICS_EVENTS_FILE: /workspace/data/events.jsonl
+    command: >
+      sh -c "pip install --no-cache-dir -r requirements.txt &&
+      uvicorn metrics_service.main:app --host 0.0.0.0 --port 8000"
+    ports:
+      - "8000:8000"
+    networks:
+      - simulation
+
+networks:
+  simulation:

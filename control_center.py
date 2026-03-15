@@ -1,76 +1,41 @@
-# control_center.py
 import asyncio
 import json
-import os
-import socket
+import shlex
 import subprocess
 import sys
-import time
-import warnings
 from datetime import datetime
 from pathlib import Path
 
 import flet as ft
-import requests
-
-# Чтобы терминал не засыпало DeprecationWarning
-warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 ROOT = Path(__file__).resolve().parent
-APP_DIR = ROOT / "app"
-REPORTS_DIR = ROOT / "reports"
-LOG_FILE = ROOT / "logs" / "server.log"
+RUNNER = ROOT / "run_all.py"
 
-HOST = "127.0.0.1"
-PORT = 5000
-BASE_URL = f"http://{HOST}:{PORT}"
-LOGIN_URL = f"{BASE_URL}/login"
-
-# Иконки: ft.icons (старое) / ft.Icons (новое)
 ICONS = getattr(ft, "icons", None) or getattr(ft, "Icons", None)
 
 
 def I(name: str):
     if ICONS is None:
         return None
-    return getattr(ICONS, name, getattr(ICONS, "SECURITY", getattr(ICONS, "INFO", None)))
-
-
-def border_all(width: int, color: str):
-    Border = getattr(ft, "Border", None)
-    if Border and hasattr(Border, "all"):
-        return Border.all(width, color)
-    if hasattr(ft, "border") and hasattr(ft.border, "all"):
-        return ft.border.all(width, color)
-    return None
+    return getattr(ICONS, name, getattr(ICONS, "INFO", None))
 
 
 def make_button(label: str, icon, on_click):
-    """
-    Делает кнопку максимально совместимо:
-    1) ft.Button(content=...) (актуальные версии)
-    2) ft.Button(text=...) / ft.Button(label, ...)
-    3) ft.ElevatedButton(...) как fallback
-    """
     Btn = getattr(ft, "Button", None)
     if Btn is not None:
-        # Самый частый вариант (у тебя именно он): content=
-        try:
-            return Btn(content=label, icon=icon, on_click=on_click)
-        except TypeError:
-            pass
-        # Иногда встречается text=
-        try:
-            return Btn(text=label, icon=icon, on_click=on_click)
-        except TypeError:
-            pass
-        # Иногда первый позиционный аргумент
+        for kwargs in (
+            {"content": label, "icon": icon, "on_click": on_click},
+            {"text": label, "icon": icon, "on_click": on_click},
+        ):
+            try:
+                return Btn(**kwargs)
+            except TypeError:
+                continue
         try:
             return Btn(label, icon=icon, on_click=on_click)
         except TypeError:
             pass
 
-    # Fallback (всегда был в старых версиях)
     EB = getattr(ft, "ElevatedButton", None)
     if EB is not None:
         try:
@@ -78,346 +43,190 @@ def make_button(label: str, icon, on_click):
         except TypeError:
             return EB(label, icon=icon, on_click=on_click)
 
-    raise RuntimeError("No Button/ElevatedButton control found in this Flet version.")
+    raise RuntimeError("No compatible button control found.")
 
 
-# Цвета (HEX)
-CLR_CYAN = "#4DD0E1"
-CLR_BLUE = "#64B5F6"
-CLR_GREEN = "#81C784"
-CLR_AMBER = "#FFD54F"
-CLR_RED = "#E57373"
-CLR_TEXT = "#E6EAF0"
-CLR_BG = "#0B0F14"
-CLR_PANEL = "#111827"
-CLR_PANEL2 = "#0F172A"
-CLR_BORDER = "#243244"
-
-
-class Pipeline:
-    def __init__(self):
-        self.server_proc: subprocess.Popen | None = None
-        self.server_external: bool = False
-        self.python_executable = self.resolve_python_executable()
-        self.runtime_env = self.build_runtime_env()
-
-    @staticmethod
-    def resolve_python_executable() -> str:
-        win_venv = ROOT / ".venv" / "Scripts" / "python.exe"
-        posix_venv = ROOT / ".venv" / "bin" / "python"
-        if win_venv.exists():
-            return str(win_venv)
-        if posix_venv.exists():
-            return str(posix_venv)
-        return sys.executable
-
-    @staticmethod
-    def build_runtime_env() -> dict[str, str]:
-        env = os.environ.copy()
-        env.setdefault("SEED_ADMIN_PASSWORD", "secret123")
-        return env
-
-    @staticmethod
-    def is_port_open(host: str, port: int) -> bool:
+def parse_last_json_line(raw: str) -> dict:
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
         try:
-            with socket.create_connection((host, port), timeout=0.5):
-                return True
-        except OSError:
-            return False
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            return payload
+    return {}
 
-    def init_db(self):
-        db_script = APP_DIR / "db_init.py"
-        if not db_script.exists():
-            return 2, "", f"Missing file: {db_script}"
 
-        p = subprocess.run(
-            [self.python_executable, str(db_script)],
-            cwd=str(APP_DIR),
-            capture_output=True,
-            text=True,
-            env=self.runtime_env,
-        )
-        return p.returncode, p.stdout, p.stderr
+def run_headless_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_args: str) -> tuple[int, str, str]:
+    cmd = [
+        sys.executable,
+        str(RUNNER),
+        "--host",
+        host,
+        "--port",
+        str(port),
+        "--health-timeout",
+        str(health_timeout),
+    ]
+    if run_id:
+        cmd.extend(["--run-id", run_id])
+    if pytest_args.strip():
+        cmd.extend(["--pytest-args", *shlex.split(pytest_args.strip())])
 
-    def start_server(self):
-        # если порт занят — считаем, что сервер уже работает
-        if self.is_port_open(HOST, PORT):
-            self.server_external = True
-            return True, "Server already running (external)."
-
-        main_py = APP_DIR / "main.py"
-        if not main_py.exists():
-            return False, f"Missing file: {main_py}"
-
-        self.server_external = False
-        self.server_proc = subprocess.Popen(
-            [self.python_executable, str(main_py)],
-            cwd=str(APP_DIR),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=self.runtime_env,
-        )
-        return True, f"Server process started ({self.python_executable})."
-
-    def wait_server_ready(self, timeout_sec=12) -> bool:
-        t0 = time.perf_counter()
-        while time.perf_counter() - t0 < timeout_sec:
-            if self.is_port_open(HOST, PORT):
-                return True
-            time.sleep(0.2)
-        return False
-
-    def stop_server(self):
-        if self.server_external:
-            return False, "External server detected: not stopping it."
-
-        if not self.server_proc:
-            return True, "No server process to stop."
-
-        if self.server_proc.poll() is None:
-            self.server_proc.terminate()
-            try:
-                self.server_proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.server_proc.kill()
-
-        self.server_proc = None
-        return True, "Server stopped."
-
-    def run_red_sqli(self):
-        payload = {"username": "admin", "password": "' OR '1'='1"}
-        r = requests.post(LOGIN_URL, data=payload, timeout=5)
-        return r.status_code, r.text
-
-    def run_blue_scan(self):
-        if not LOG_FILE.exists():
-            return []
-        suspicious = []
-        for line in LOG_FILE.read_text(encoding="utf-8").splitlines():
-            up = line.upper()
-            if (" OR " in up) or ("UNION" in up) or ("SELECT" in up) or ("--" in up) or ("/*" in up):
-                suspicious.append(line)
-        return suspicious
-
-    def run_pytest(self):
-        p = subprocess.run(
-            [self.python_executable, "-m", "pytest", "blue_agent/test_patch.py", "-q"],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            env=self.runtime_env,
-        )
-        return p.returncode, p.stdout, p.stderr
-
-    def save_metrics(self, metrics: dict) -> Path:
-        REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-        run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out = REPORTS_DIR / f"run_{run_id}.json"
-        out.write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
-        return out
+    proc = subprocess.run(
+        cmd,
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
 
 
 def main(page: ft.Page):
-    page.title = "Red vs Blue • Control Center"
+    page.title = "Red vs Blue Control Center"
     page.theme_mode = ft.ThemeMode.DARK
-    page.window_width = 980
+    page.window_width = 1000
     page.window_height = 720
-    page.bgcolor = CLR_BG
+    page.bgcolor = "#0B0F14"
 
-    # гарантируем директории
-    (ROOT / "logs").mkdir(parents=True, exist_ok=True)
-    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-
-    pipe = Pipeline()
     running = {"flag": False}
+
+    run_id_input = ft.TextField(label="RUN_ID (optional)", value="", width=280)
+    host_input = ft.TextField(label="Host", value="127.0.0.1", width=180)
+    port_input = ft.TextField(label="Port", value="5000", width=140)
+    health_timeout_input = ft.TextField(label="Health timeout (sec)", value="15", width=190)
+    pytest_args_input = ft.TextField(label="Pytest args (optional)", value="", expand=True)
+
+    status = ft.Text(value="READY", color="#81C784", size=14)
 
     console = ft.TextField(
         value="",
         multiline=True,
         read_only=True,
         expand=True,
-        border_color=CLR_BORDER,
-        text_style=ft.TextStyle(font_family="Consolas", size=13, color=CLR_TEXT),
-        bgcolor=CLR_PANEL2,
+        border_color="#243244",
+        text_style=ft.TextStyle(font_family="Consolas", size=13, color="#E6EAF0"),
+        bgcolor="#0F172A",
     )
 
-    def log(msg: str):
+    def log(message: str):
         ts = datetime.now().strftime("%H:%M:%S")
-        console.value += f"[{ts}] {msg}\n"
+        console.value += f"[{ts}] {message}\n"
         page.update()
-
-    status = ft.Text(value="READY", color=CLR_GREEN, size=14)
 
     def set_status(text: str, color: str):
         status.value = text
         status.color = color
         page.update()
 
-    async def run_safe(title: str, action_coro):
-        set_status(f"RUNNING: {title}", CLR_AMBER)
-        t0 = time.perf_counter()
-        try:
-            result = await action_coro
-            dt = time.perf_counter() - t0
-            set_status(f"OK: {title} ({dt:.2f}s)", CLR_GREEN)
-            return True, result, dt
-        except Exception as e:
-            dt = time.perf_counter() - t0
-            set_status(f"FAIL: {title} ({dt:.2f}s)", CLR_RED)
-            log(f"[ERROR] {title}: {e}")
-            return False, None, dt
-
     def launch(coro):
         async def _runner():
             try:
                 await coro
-            except Exception as e:
-                # сюда попадает только то, что не поймали внутри run_safe
-                log(f"[TASK ERROR] {e}")
+            except Exception as exc:
+                log(f"[ERROR] {exc}")
+                set_status("FAIL", "#E57373")
+            finally:
+                running["flag"] = False
 
         asyncio.create_task(_runner())
 
-    async def do_init_db(_e=None):
-        rc, out, err = await asyncio.to_thread(pipe.init_db)
-        log("db_init.py executed")
-        if out.strip():
-            log(out.strip())
-        if err.strip():
-            log(err.strip())
-        if rc != 0:
-            raise RuntimeError(f"DB init failed (rc={rc})")
-        return rc
-
-    async def do_start_server(_e=None):
-        ok, msg = await asyncio.to_thread(pipe.start_server)
-        log(msg)
-        if not ok:
-            raise RuntimeError(msg)
-
-        ready = await asyncio.to_thread(pipe.wait_server_ready, 12)
-        if not ready:
-            raise RuntimeError(f"Server not ready on {BASE_URL}")
-        log(f"Server is listening on {BASE_URL}")
-        return True
-
-    async def do_stop_server(_e=None):
-        ok, msg = await asyncio.to_thread(pipe.stop_server)
-        log(msg)
-        if not ok:
-            raise RuntimeError(msg)
-        return True
-
-    async def do_red(_e=None):
-        code, text = await asyncio.to_thread(pipe.run_red_sqli)
-        log(f"[RED] status={code} resp={text[:160]}")
-        return code
-
-    async def do_blue(_e=None):
-        findings = await asyncio.to_thread(pipe.run_blue_scan)
-        log(f"[BLUE] findings={len(findings)}")
-        if findings:
-            log(f"[BLUE] first: {findings[0][:200]}")
-        return len(findings)
-
-    async def do_pytest(_e=None):
-        rc, out, err = await asyncio.to_thread(pipe.run_pytest)
-        log(f"[PYTEST] returncode={rc}")
-        tail = "\n".join(out.splitlines()[-14:])
-        if tail.strip():
-            log(tail)
-        if err.strip():
-            log(err.strip())
-        if rc != 0:
-            raise RuntimeError("Pytest failed")
-        return rc
-
     async def do_run_all(_e=None):
         if running["flag"]:
-            log("RUN ALL ignored: already running.")
+            log("RUN ALL ignored: pipeline is already running.")
             return
+
+        if not RUNNER.exists():
+            raise RuntimeError(f"Missing headless runner: {RUNNER}")
+
         running["flag"] = True
+        run_id = run_id_input.value.strip()
+        host = host_input.value.strip() or "127.0.0.1"
 
-        metrics = {"steps": {}, "results": {}}
         try:
-            ok, _, dt = await run_safe("Init DB", do_init_db())
-            metrics["steps"]["init_db_sec"] = round(dt, 4)
-            if not ok:
-                return
+            port = int(port_input.value.strip())
+        except ValueError as exc:
+            raise RuntimeError("Port must be an integer.") from exc
 
-            ok, _, dt = await run_safe("Start Server", do_start_server())
-            metrics["steps"]["start_server_sec"] = round(dt, 4)
-            if not ok:
-                return
+        try:
+            health_timeout = int(health_timeout_input.value.strip())
+        except ValueError as exc:
+            raise RuntimeError("Health timeout must be an integer.") from exc
 
-            ok, red_code, dt = await run_safe("Red SQLi", do_red())
-            metrics["steps"]["red_sec"] = round(dt, 4)
-            metrics["results"]["red_status"] = red_code
-            if not ok:
-                return
+        pytest_args = pytest_args_input.value
+        set_status("RUNNING", "#FFD54F")
+        log("Starting headless pipeline via run_all.py")
 
-            ok, blue_cnt, dt = await run_safe("Blue Scan", do_blue())
-            metrics["steps"]["blue_sec"] = round(dt, 4)
-            metrics["results"]["blue_findings"] = blue_cnt
-            if not ok:
-                return
+        returncode, stdout, stderr = await asyncio.to_thread(
+            run_headless_pipeline,
+            run_id,
+            host,
+            port,
+            health_timeout,
+            pytest_args,
+        )
 
-            ok, _, dt = await run_safe("Pytest", do_pytest())
-            metrics["steps"]["pytest_sec"] = round(dt, 4)
-            if not ok:
-                return
+        if stdout.strip():
+            for line in stdout.splitlines()[-40:]:
+                log(line)
+        if stderr.strip():
+            for line in stderr.splitlines()[-40:]:
+                log(f"[stderr] {line}")
 
-            out_path = await asyncio.to_thread(pipe.save_metrics, metrics)
-            log(f"[REPORT] saved: {out_path}")
+        summary = parse_last_json_line(stdout)
+        if summary.get("run_id"):
+            run_id_input.value = summary["run_id"]
 
-        finally:
-            running["flag"] = False
+        if returncode == 0:
+            set_status("OK", "#81C784")
+            log(f"Pipeline succeeded. Report: {summary.get('report_path')}")
+            return
 
-    header = ft.Container(
-        content=ft.Row(
-            [
-                ft.Icon(I("SECURITY"), color=CLR_CYAN),
-                ft.Text("Red vs Blue • Control Center", size=22, weight=ft.FontWeight.BOLD, color=CLR_TEXT),
-                ft.Container(expand=True),
-                status,
-            ],
-            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-        ),
-        padding=12,
-        bgcolor=CLR_PANEL,
-        border_radius=12,
-        border=border_all(1, CLR_BORDER),
+        set_status("FAIL", "#E57373")
+        log(f"Pipeline failed (exit_code={returncode}). Report: {summary.get('report_path')}")
+
+    header = ft.Row(
+        [
+            ft.Icon(I("SECURITY"), color="#4DD0E1"),
+            ft.Text("Red vs Blue Control Center", size=22, weight=ft.FontWeight.BOLD, color="#E6EAF0"),
+            ft.Container(expand=True),
+            status,
+        ],
+        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
     )
 
-    # Wrap нет в твоей версии -> Row(wrap=True)
-    buttons = ft.Row(
+    controls = ft.Row(
+        [
+            run_id_input,
+            host_input,
+            port_input,
+            health_timeout_input,
+        ],
         wrap=True,
         spacing=10,
-        controls=[
-            make_button("Init SQLite", I("STORAGE"), lambda e: launch(run_safe("Init DB", do_init_db(e)))),
-            make_button("Start Server", I("PLAY_ARROW"), lambda e: launch(run_safe("Start Server", do_start_server(e)))),
-            make_button("Stop Server", I("STOP"), lambda e: launch(run_safe("Stop Server", do_stop_server(e)))),
-            make_button("Run Red (SQLi)", I("BUG_REPORT"), lambda e: launch(run_safe("Red SQLi", do_red(e)))),
-            make_button("Run Blue (Scan)", I("SEARCH"), lambda e: launch(run_safe("Blue Scan", do_blue(e)))),
-            make_button("Run Pytest", I("CHECK_CIRCLE"), lambda e: launch(run_safe("Pytest", do_pytest(e)))),
-            make_button("RUN ALL", I("ROCKET_LAUNCH"), lambda e: launch(do_run_all(e))),
-        ],
     )
+
+    run_button = make_button("RUN ALL", I("ROCKET_LAUNCH"), lambda e: launch(do_run_all(e)))
 
     page.add(
         ft.Column(
             [
                 header,
-                buttons,
-                ft.Text("Console", size=14, weight=ft.FontWeight.W_600, color=CLR_BLUE),
-                ft.Container(content=console, expand=True, padding=8, border_radius=12, bgcolor=CLR_PANEL2),
+                controls,
+                pytest_args_input,
+                run_button,
+                ft.Text("Console", size=14, weight=ft.FontWeight.W_600, color="#64B5F6"),
+                ft.Container(content=console, expand=True, padding=8, border_radius=12, bgcolor="#0F172A"),
             ],
             expand=True,
             spacing=12,
         )
     )
 
-    log("Ready. Use buttons or RUN ALL. (Local lab only.)")
+    log("Ready. GUI now delegates execution to run_all.py")
 
 
 if hasattr(ft, "run"):

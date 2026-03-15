@@ -1,1 +1,2 @@
-"""Shared modules for app and agents."""
+"""Shared helpers for agents and services."""
+

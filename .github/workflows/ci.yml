@@ -1,0 +1,125 @@
+name: pytest
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Debug repo structure
+        run: |
+          set -euxo pipefail
+          python -V
+          pip -V
+          ls -la
+          echo "---- important files ----"
+          find . -maxdepth 4 -type f \
+            \( -name "requirements*.txt" -o -name "pyproject.toml" -o -name "setup.py" -o -name "pytest.ini" -o -name "tox.ini" \) \
+            -print
+
+      - name: Install dependencies (safe)
+        run: |
+          set -euxo pipefail
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          elif [ -f pyproject.toml ]; then
+            pip install .
+          else
+            echo "No requirements.txt / pyproject.toml found -> installing pytest only"
+          fi
+          # Ensure CI can run both tests and local Flask app fallback.
+          pip install pytest requests flask
+          pip freeze | head -n 80
+
+      - name: Start app services
+        run: |
+          set -euo pipefail
+          compose_file=""
+          for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+            if [ -f "$f" ]; then
+              compose_file="$f"
+              break
+            fi
+          done
+
+          if [ -z "$compose_file" ]; then
+            echo "No compose file found. Cannot start services."
+            false
+          fi
+
+          docker compose -f "$compose_file" up -d --build
+
+          wait_for_health() {
+            local name="$1"
+            local url="$2"
+            for i in $(seq 1 30); do
+              code=$(curl -s -o /dev/null -w "%{http_code}" "$url" || true)
+              if [ "$code" = "200" ]; then
+                echo "$name is healthy at $url"
+                return 0
+              fi
+              echo "Waiting for $name at $url (attempt $i/30, last code: ${code:-none})"
+              sleep 1
+            done
+            echo "$name did not become healthy at $url within 30 seconds"
+            false
+          }
+
+          wait_for_health "site1" "http://localhost:5001/health"
+          wait_for_health "site2" "http://localhost:5002/health"
+          wait_for_health "site3" "http://localhost:5003/health"
+
+          docker compose -f "$compose_file" ps
+
+      - name: Run tests
+        env:
+          PYTHONPATH: .
+          APP_BASE_URL: http://localhost:5001
+        run: |
+          set -euxo pipefail
+          python -m pytest -vv
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: |
+          compose_file=""
+          for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+            if [ -f "$f" ]; then
+              compose_file="$f"
+              break
+            fi
+          done
+          if [ -n "$compose_file" ]; then
+            docker compose -f "$compose_file" logs --no-color --tail=200 || true
+          fi
+
+      - name: Shutdown services
+        if: always()
+        run: |
+          compose_file=""
+          for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+            if [ -f "$f" ]; then
+              compose_file="$f"
+              break
+            fi
+          done
+          if [ -n "$compose_file" ]; then
+            docker compose -f "$compose_file" down -v || true
+          else
+            docker compose down -v || true
+          fi

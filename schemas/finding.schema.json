@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BlueFinding",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "event",
+    "ts",
+    "run_id",
+    "request_id",
+    "ip",
+    "username",
+    "result",
+    "reason",
+    "severity",
+    "attack_type",
+    "evidence"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string"
+    },
+    "event": {
+      "type": "string",
+      "enum": ["BLUE_SQLI_FINDING", "BLUE_IDOR_FINDING"]
+    },
+    "ts": {
+      "type": "string"
+    },
+    "run_id": {
+      "type": ["string", "null"]
+    },
+    "request_id": {
+      "type": ["string", "null"]
+    },
+    "ip": {
+      "type": ["string", "null"]
+    },
+    "username": {
+      "type": ["string", "null"]
+    },
+    "result": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["medium", "high", "critical"]
+    },
+    "attack_type": {
+      "type": "string"
+    },
+    "uri": {
+      "type": ["string", "null"]
+    },
+    "source_ts": {
+      "type": ["string", "null"]
+    },
+    "signals": {
+      "type": "object"
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["request_id", "username", "ip", "source_event"],
+      "properties": {
+        "request_id": {
+          "type": ["string", "null"]
+        },
+        "username": {
+          "type": ["string", "null"]
+        },
+        "ip": {
+          "type": ["string", "null"]
+        },
+        "source_event": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

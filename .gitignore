@@ -1,8 +1,11 @@
-﻿.venv/
+.venv/
 __pycache__/
+**/__pycache__/
+*.pyc
 .pytest_cache/
 
-logs/**
+logs/
+reports/
 app/logs/**
 
 *.joblib
