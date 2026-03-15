@@ -108,6 +108,27 @@ def scroll_to_end_safe(control: Any):
             pass
 
 
+async def _copy_to_clipboard(page: ft.Page, text: str, label: str):
+    message = f"{label} copied"
+    if not text or not text.strip():
+        message = f"{label}: nothing to copy"
+    else:
+        await ft.Clipboard().set(text)
+
+    snack = ft.SnackBar(content=ft.Text(message))
+    show_dialog = getattr(page, "show_dialog", None)
+    if callable(show_dialog):
+        show_dialog(snack)
+    else:
+        show_snack_bar = getattr(page, "show_snack_bar", None)
+        if callable(show_snack_bar):
+            show_snack_bar(snack)
+        else:
+            page.snack_bar = snack
+            page.snack_bar.open = True
+    page.update()
+
+
 def format_action(event: dict[str, Any]) -> str:
     phase = str(event.get("phase") or event.get("event") or "EVENT")
     state = event.get("state")
@@ -247,7 +268,12 @@ def main(page: ft.Page):
 
     run_id_input = ft.TextField(label="RUN_ID (optional)", value="", width=280)
     host_input = ft.TextField(label="Host", value="127.0.0.1", width=180)
-    port_input = ft.TextField(label="Port", value="5000", width=140)
+    port_input = ft.TextField(
+        label="Base port (legacy)",
+        value="",
+        hint_text="Compose uses host ports 5001/5002/5003",
+        width=260,
+    )
     health_timeout_input = ft.TextField(label="Health timeout (sec)", value="15", width=190)
     pytest_args_input = ft.TextField(label="Pytest args (optional)", value="-q", expand=True)
 
@@ -260,33 +286,17 @@ def main(page: ft.Page):
 
     open_report_button = make_button("Open report", I("DESCRIPTION"), lambda e: open_report())
     open_folder_button = make_button("Open run folder", I("FOLDER_OPEN"), lambda e: open_run_folder())
-    copy_actions_button = make_button("Copy actions", I("CONTENT_COPY"), lambda e: copy_actions())
-    copy_console_button = make_button("Copy console", I("CONTENT_COPY"), lambda e: copy_console())
     open_report_button.disabled = True
     open_folder_button.disabled = True
 
-    def show_snack(message: str):
-        snack = ft.SnackBar(content=ft.Text(message))
-        show_snack_bar = getattr(page, "show_snack_bar", None)
-        if callable(show_snack_bar):
-            show_snack_bar(snack)
-            return
-        page.snack_bar = snack
-        page.snack_bar.open = True
-        page.update()
+    async def on_copy_actions(_e):
+        await _copy_to_clipboard(page, buffers["actions_text"], "Actions")
 
-    def copy_text(value: str, copied_label: str):
-        page.set_clipboard(value)
-        if value.strip():
-            show_snack(f"{copied_label} copied")
-        else:
-            show_snack("Nothing to copy")
+    async def on_copy_console(_e):
+        await _copy_to_clipboard(page, buffers["console_text"], "Console")
 
-    def copy_actions():
-        copy_text(buffers["actions_text"], "Actions")
-
-    def copy_console():
-        copy_text(buffers["console_text"], "Console")
+    copy_actions_button = make_button("Copy actions", I("CONTENT_COPY"), on_copy_actions)
+    copy_console_button = make_button("Copy console", I("CONTENT_COPY"), on_copy_console)
 
     def append_console(line: str):
         if buffers["console_text"]:
@@ -408,10 +418,16 @@ def main(page: ft.Page):
         run_id = run_id_input.value.strip() or datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         host = host_input.value.strip() or "127.0.0.1"
 
-        try:
-            port = int(port_input.value.strip())
-        except ValueError as exc:
-            raise RuntimeError("Port must be an integer.") from exc
+        port_raw = port_input.value.strip()
+        legacy_port: int | None = None
+        if port_raw and port_raw != "0":
+            try:
+                parsed_port = int(port_raw)
+            except ValueError as exc:
+                raise RuntimeError("Legacy port must be an integer.") from exc
+            if parsed_port <= 0:
+                raise RuntimeError("Legacy port must be > 0.")
+            legacy_port = parsed_port
 
         try:
             health_timeout = int(health_timeout_input.value.strip())
@@ -429,11 +445,11 @@ def main(page: ft.Page):
             run_id,
             "--host",
             host,
-            "--port",
-            str(port),
             "--health-timeout",
             str(health_timeout),
         ]
+        if legacy_port is not None:
+            cmd.extend(["--port", str(legacy_port)])
         if pytest_args:
             cmd.extend(["--pytest-args", *shlex.split(pytest_args)])
 

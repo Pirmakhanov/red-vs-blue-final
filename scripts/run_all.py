@@ -23,6 +23,18 @@ REPORTS_DIR = ROOT / "reports"
 LOGS_DIR = ROOT / "logs"
 REPORT_SCHEMA_PATH = ROOT / "schemas" / "report.schema.json"
 SERVICES_CONFIG_PATH = ROOT / "configs" / "services.json"
+COMPOSE_FILE_CANDIDATES = (
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+)
+DEFAULT_SERVICE_BASE_URLS = {
+    "site1": "http://localhost:5001",
+    "site2": "http://localhost:5002",
+    "site3": "http://localhost:5003",
+}
+COMPOSE_SITE1_SERVER_LOG = ROOT / "logs" / "server.jsonl"
 
 
 def iso_now() -> str:
@@ -89,32 +101,47 @@ def emit_event(events_path: Path, payload: dict[str, Any]):
     print(f"[{phase}] {message}", flush=True)
 
 
-def load_health_targets(host: str, port: int) -> list[tuple[str, str]]:
-    targets: list[tuple[str, str]] = [("site1", f"http://{host}:{port}/health")]
+def resolve_compose_file() -> Path | None:
+    for filename in COMPOSE_FILE_CANDIDATES:
+        candidate = ROOT / filename
+        if candidate.exists():
+            return candidate
+    return None
 
-    default_sites = {
-        "site2": "http://localhost:5002/health",
-        "site3": "http://localhost:5003/health",
-    }
 
-    payload: dict[str, Any] = {}
-    if SERVICES_CONFIG_PATH.exists():
-        try:
-            loaded = json.loads(SERVICES_CONFIG_PATH.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                payload = loaded
-        except json.JSONDecodeError:
-            payload = {}
+def compose_command(compose_file: Path, *args: str) -> list[str]:
+    return ["docker", "compose", "-f", str(compose_file), *args]
 
-    for site_name in ("site2", "site3"):
-        configured_url = None
-        site_item = payload.get(site_name)
-        if isinstance(site_item, dict):
-            base_url = site_item.get("base_url")
-            if isinstance(base_url, str) and base_url.strip():
-                configured_url = base_url.rstrip("/") + "/health"
-        targets.append((site_name, configured_url or default_sites[site_name]))
-    return targets
+
+def resolve_service_base_urls() -> dict[str, str]:
+    base_urls = dict(DEFAULT_SERVICE_BASE_URLS)
+    if not SERVICES_CONFIG_PATH.exists():
+        return base_urls
+
+    try:
+        payload = json.loads(SERVICES_CONFIG_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return base_urls
+
+    if not isinstance(payload, dict):
+        return base_urls
+
+    for site_name in ("site1", "site2", "site3"):
+        site_payload = payload.get(site_name)
+        if not isinstance(site_payload, dict):
+            continue
+        configured_base = site_payload.get("base_url")
+        if isinstance(configured_base, str) and configured_base.strip():
+            base_urls[site_name] = configured_base.rstrip("/")
+    return base_urls
+
+
+def load_health_targets(*, compose_mode: bool, host: str, port: int) -> list[tuple[str, str]]:
+    if not compose_mode:
+        return [("site1", f"http://{host}:{port}/health")]
+
+    base_urls = resolve_service_base_urls()
+    return [(site_name, f"{base_urls[site_name]}/health") for site_name in ("site1", "site2", "site3")]
 
 
 def probe_health_once(url: str) -> tuple[bool, int, str]:
@@ -193,12 +220,113 @@ def run_command(cmd: list[str], env: dict[str, str], timeout: int | None = None)
     }
 
 
-def is_port_open(host: str, port: int) -> bool:
+def is_port_in_use(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex((host, port)) == 0
+
+
+def find_free_port(host: str, start: int = 5100, end: int = 5199) -> int:
+    for candidate in range(start, end + 1):
+        if not is_port_in_use(host, candidate):
+            return candidate
+    raise RuntimeError(f"No free port found in range {start}-{end}")
+
+
+def run_compose_command(compose_file: Path, args: list[str], timeout: int | None = None) -> dict[str, Any]:
+    started = time.perf_counter()
+    cmd = compose_command(compose_file, *args)
     try:
-        with socket.create_connection((host, port), timeout=0.5):
-            return True
-    except OSError:
-        return False
+        proc = subprocess.run(
+            cmd,
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        return {
+            "ok": False,
+            "returncode": None,
+            "duration_ms": duration_ms,
+            "stdout_tail": "",
+            "stderr_tail": "",
+            "stdout_raw": "",
+            "stderr_raw": "",
+            "error": f"EXEC_NOT_FOUND:{exc}",
+            "command": " ".join(cmd),
+        }
+    except subprocess.TimeoutExpired as exc:
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        return {
+            "ok": False,
+            "returncode": None,
+            "duration_ms": duration_ms,
+            "stdout_tail": tail(exc.stdout or "", max_lines=80),
+            "stderr_tail": tail(exc.stderr or "", max_lines=80),
+            "error": "TIMEOUT",
+            "command": " ".join(cmd),
+        }
+
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "duration_ms": duration_ms,
+        "stdout_tail": tail(proc.stdout, max_lines=80),
+        "stderr_tail": tail(proc.stderr, max_lines=80),
+        "stdout_raw": proc.stdout,
+        "stderr_raw": proc.stderr,
+        "error": "",
+        "command": " ".join(cmd),
+    }
+
+
+def safe_compose_down(compose_file: Path | None) -> dict[str, Any]:
+    if compose_file is None:
+        return {
+            "ok": True,
+            "returncode": 0,
+            "duration_ms": 0,
+            "stdout_tail": "",
+            "stderr_tail": "",
+            "error": "SKIPPED_NO_COMPOSE_FILE",
+            "command": "docker compose down -v",
+        }
+    return run_compose_command(compose_file, ["down", "-v"], timeout=120)
+
+
+def dump_compose_debug(compose_file: Path | None, log_path: Path):
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if compose_file is None:
+        log_path.write_text("No compose file found; compose diagnostics skipped.\n", encoding="utf-8")
+        return
+
+    sections: list[tuple[str, list[str]]] = [
+        ("compose ps", ["ps"]),
+        ("compose logs --no-color --tail=200", ["logs", "--no-color", "--tail=200"]),
+    ]
+
+    chunks: list[str] = []
+    for title, args in sections:
+        result = run_compose_command(compose_file, args, timeout=120)
+        chunks.append(f"===== {title} =====\n")
+        chunks.append(f"command: {result.get('command')}\n")
+        chunks.append(f"returncode: {result.get('returncode')}\n")
+        stdout_raw = str(result.get("stdout_raw", "")).strip()
+        stderr_raw = str(result.get("stderr_raw", "")).strip()
+        if stdout_raw:
+            chunks.append("\n--- stdout ---\n")
+            chunks.append(stdout_raw + "\n")
+        if stderr_raw:
+            chunks.append("\n--- stderr ---\n")
+            chunks.append(stderr_raw + "\n")
+        if not stdout_raw and not stderr_raw:
+            chunks.append("\n(no output)\n")
+        chunks.append("\n")
+
+    log_path.write_text("".join(chunks), encoding="utf-8")
 
 
 def wait_health(health_url: str, timeout_sec: int, server_proc: subprocess.Popen | None = None) -> tuple[bool, int, str]:
@@ -261,6 +389,7 @@ def build_run_context(run_id: str) -> dict[str, Path]:
         "blue_log": run_dir / "blue.jsonl",
         "events_file": run_dir / "events.jsonl",
         "server_stdout": run_dir / "server_stdout.log",
+        "compose_tail": run_dir / "compose_tail.log",
         "report_path": REPORTS_DIR / f"run_{run_id}.json",
     }
 
@@ -270,9 +399,14 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
     started_perf = time.perf_counter()
     context = build_run_context(run_id)
     events_path = context["events_file"]
-    base_url = f"http://{host}:{port}"
-    health_url = f"{base_url}/health"
-    health_targets = load_health_targets(host, port)
+    compose_file = resolve_compose_file()
+    compose_mode = compose_file is not None
+    requested_port = port if port and port > 0 else 0
+    effective_legacy_port = requested_port if requested_port else 5000
+    service_base_urls = resolve_service_base_urls()
+
+    base_url = service_base_urls["site1"] if compose_mode else f"http://{host}:{effective_legacy_port}"
+    health_targets = load_health_targets(compose_mode=compose_mode, host=host, port=effective_legacy_port)
 
     env = os.environ.copy()
     env.update(
@@ -284,7 +418,7 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             "BLUE_LOG": str(context["blue_log"]),
             "BASE_URL": base_url,
             "HOST": host,
-            "PORT": str(port),
+            "PORT": str(effective_legacy_port),
         }
     )
 
@@ -313,8 +447,10 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             "red_log": str(context["red_log"]),
             "blue_log": str(context["blue_log"]),
             "events": str(context["events_file"]),
+            "compose_tail": str(context["compose_tail"]),
             "report": str(context["report_path"]),
         },
+        "mode": "compose" if compose_mode else "legacy",
     }
 
     emit_event(
@@ -326,6 +462,8 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             "log_dir": str(context["run_dir"]),
             "events_path": str(events_path),
             "report_path_expected": str(context["report_path"]),
+            "mode": report["mode"],
+            "compose_file": str(compose_file) if compose_file else None,
         },
     )
 
@@ -355,141 +493,283 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
         compose_phase_done = True
 
     try:
-        emit_event(
-            events_path,
-            {
-                "phase": "COMPOSE_UP",
-                "msg": "start",
-                "state": "start",
-            },
-        )
+        if compose_mode:
+            if requested_port and is_port_in_use(host, requested_port):
+                emit_event(
+                    events_path,
+                    {
+                        "phase": "PORT_IN_USE",
+                        "msg": f"{host}:{requested_port} is occupied",
+                        "host": host,
+                        "port": requested_port,
+                    },
+                )
+                fallback_port = find_free_port(host)
+                effective_legacy_port = fallback_port
+                emit_event(
+                    events_path,
+                    {
+                        "phase": "PORT_FALLBACK",
+                        "msg": f"fallback {fallback_port} (compose mode keeps service ports 5001/5002/5003)",
+                        "requested_port": requested_port,
+                        "fallback_port": fallback_port,
+                        "mode": "compose",
+                    },
+                )
+            elif requested_port:
+                effective_legacy_port = requested_port
 
-        port_precheck = {
-            "ok": not is_port_open(host, port),
-            "returncode": 0,
-            "duration_ms": 0,
-            "host": host,
-            "port": port,
-            "error": "",
-        }
-        if not port_precheck["ok"]:
-            port_precheck["returncode"] = 1
-            port_precheck["error"] = f"PORT_IN_USE:{host}:{port}"
-        record_step("precheck_port", port_precheck)
-        if not port_precheck["ok"]:
-            success = False
-            finish_compose_phase("error", port_precheck["error"])
-            return 1, report
+            env["PORT"] = str(effective_legacy_port)
+            env["BASE_URL"] = service_base_urls["site1"]
+            record_step(
+                "port_resolution",
+                {
+                    "ok": True,
+                    "returncode": 0,
+                    "duration_ms": 0,
+                    "requested_port": requested_port or None,
+                    "effective_port": effective_legacy_port,
+                    "compose_mode": True,
+                },
+            )
 
-        init_result = run_command([sys.executable, str(DB_INIT_SCRIPT)], env=env)
-        record_step("init_db", init_result)
-        if not init_result["ok"]:
-            success = False
-            finish_compose_phase("error", "INIT_DB_FAILED")
-            return 1, report
+            emit_event(events_path, {"phase": "COMPOSE_DOWN", "msg": "startup cleanup", "state": "start"})
+            compose_down_pre = safe_compose_down(compose_file)
+            record_step("compose_down_pre", compose_down_pre)
+            emit_event(
+                events_path,
+                {
+                    "phase": "COMPOSE_DOWN",
+                    "msg": "startup cleanup done",
+                    "state": "end",
+                    "outcome": "ok" if compose_down_pre.get("ok") else "warning",
+                    "returncode": compose_down_pre.get("returncode"),
+                },
+            )
 
-        started = time.perf_counter()
-        server_stdout_handle = context["server_stdout"].open("a", encoding="utf-8")
-        server_proc = subprocess.Popen(
-            [sys.executable, str(SERVER_SCRIPT)],
-            cwd=str(ROOT),
-            env=env,
-            stdout=server_stdout_handle,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        record_step(
-            "start_server",
-            {
-                "ok": True,
-                "returncode": None,
-                "duration_ms": int((time.perf_counter() - started) * 1000),
-                "pid": server_proc.pid,
-            },
-        )
+            COMPOSE_SITE1_SERVER_LOG.parent.mkdir(parents=True, exist_ok=True)
+            COMPOSE_SITE1_SERVER_LOG.write_text("", encoding="utf-8")
 
-        emit_event(
-            events_path,
-            {
-                "phase": "HEALTH_CHECK",
-                "msg": "site1 start",
-                "site": "site1",
-                "url": health_url,
-                "state": "start",
-            },
-        )
-        health_ok, health_ms, health_error = wait_health(health_url, timeout_sec=health_timeout, server_proc=server_proc)
-        health_payload = {
-            "ok": health_ok,
-            "returncode": 0 if health_ok else 1,
-            "duration_ms": health_ms,
-            "health_url": health_url,
-            "error": health_error,
-        }
-        record_step("wait_health", health_payload)
-        emit_event(
-            events_path,
-            {
-                "phase": "HEALTH_CHECK",
-                "msg": "site1 ok" if health_ok else "site1 error",
-                "site": "site1",
-                "url": health_url,
-                "state": "end",
-                "ok": health_ok,
-                "latency_ms": health_ms,
-                "error": health_error,
-            },
-        )
-        if not health_ok:
-            success = False
-            finish_compose_phase("error", health_error or "HEALTH_CHECK_FAILED")
-            return 1, report
+            emit_event(events_path, {"phase": "COMPOSE_UP", "msg": "start", "state": "start"})
+            compose_up = run_compose_command(compose_file, ["up", "-d", "--build"], timeout=600)
+            record_step("compose_up", compose_up)
+            if not compose_up["ok"]:
+                success = False
+                dump_compose_debug(compose_file, context["compose_tail"])
+                record_step(
+                    "compose_debug_dump",
+                    {
+                        "ok": True,
+                        "returncode": 0,
+                        "duration_ms": 0,
+                        "path": str(context["compose_tail"]),
+                    },
+                )
+                emit_event(
+                    events_path,
+                    {
+                        "phase": "COMPOSE_DEBUG",
+                        "msg": "dumped compose diagnostics",
+                        "path": str(context["compose_tail"]),
+                    },
+                )
+                finish_compose_phase("error", "COMPOSE_UP_FAILED")
+                return 1, report
 
-        health_checks: list[dict[str, Any]] = [
-            {
-                "site": "site1",
-                "url": health_url,
-                "ok": health_ok,
-                "latency_ms": health_ms,
-                "error": health_error,
-            }
-        ]
-        for site_name, site_health_url in health_targets:
-            if site_name == "site1":
-                continue
-            site_ok, site_latency_ms, site_error = probe_health_once(site_health_url)
-            check_payload = {
-                "site": site_name,
-                "url": site_health_url,
-                "ok": site_ok,
-                "latency_ms": site_latency_ms,
-                "error": site_error,
-            }
-            health_checks.append(check_payload)
+            health_checks: list[dict[str, Any]] = []
+            for site_name, site_health_url in health_targets:
+                emit_event(
+                    events_path,
+                    {
+                        "phase": "HEALTH_CHECK",
+                        "msg": f"{site_name} start",
+                        "site": site_name,
+                        "url": site_health_url,
+                        "state": "start",
+                    },
+                )
+                site_ok, site_latency_ms, site_error = wait_health(site_health_url, timeout_sec=health_timeout, server_proc=None)
+                check_payload = {
+                    "site": site_name,
+                    "url": site_health_url,
+                    "ok": site_ok,
+                    "latency_ms": site_latency_ms,
+                    "error": site_error,
+                }
+                health_checks.append(check_payload)
+                emit_event(
+                    events_path,
+                    {
+                        "phase": "HEALTH_CHECK",
+                        "msg": f"{site_name} ok" if site_ok else f"{site_name} error",
+                        "site": site_name,
+                        "url": site_health_url,
+                        "state": "end",
+                        "ok": site_ok,
+                        "latency_ms": site_latency_ms,
+                        "error": site_error,
+                    },
+                )
+
+                if not site_ok:
+                    success = False
+                    dump_compose_debug(compose_file, context["compose_tail"])
+                    record_step(
+                        "compose_debug_dump",
+                        {
+                            "ok": True,
+                            "returncode": 0,
+                            "duration_ms": 0,
+                            "path": str(context["compose_tail"]),
+                        },
+                    )
+                    emit_event(
+                        events_path,
+                        {
+                            "phase": "COMPOSE_DEBUG",
+                            "msg": "dumped compose diagnostics",
+                            "path": str(context["compose_tail"]),
+                        },
+                    )
+                    record_step(
+                        "health_checks",
+                        {
+                            "ok": False,
+                            "returncode": 1,
+                            "duration_ms": sum(int(item.get("latency_ms", 0)) for item in health_checks),
+                            "checks": health_checks,
+                        },
+                    )
+                    finish_compose_phase("error", site_error or "HEALTH_CHECK_FAILED")
+                    return 1, report
+
+            record_step(
+                "health_checks",
+                {
+                    "ok": True,
+                    "returncode": 0,
+                    "duration_ms": sum(int(item.get("latency_ms", 0)) for item in health_checks),
+                    "checks": health_checks,
+                },
+            )
+            finish_compose_phase("ok")
+        else:
+            runtime_port = effective_legacy_port
+            if is_port_in_use(host, runtime_port):
+                emit_event(
+                    events_path,
+                    {
+                        "phase": "PORT_IN_USE",
+                        "msg": f"{host}:{runtime_port} is occupied",
+                        "host": host,
+                        "port": runtime_port,
+                    },
+                )
+                fallback_port = find_free_port(host)
+                runtime_port = fallback_port
+                emit_event(
+                    events_path,
+                    {
+                        "phase": "PORT_FALLBACK",
+                        "msg": f"fallback {fallback_port}",
+                        "requested_port": effective_legacy_port,
+                        "fallback_port": fallback_port,
+                        "mode": "legacy",
+                    },
+                )
+            effective_legacy_port = runtime_port
+            base_url = f"http://{host}:{effective_legacy_port}"
+            health_url = f"{base_url}/health"
+            env["BASE_URL"] = base_url
+            env["PORT"] = str(effective_legacy_port)
+
+            record_step(
+                "port_resolution",
+                {
+                    "ok": True,
+                    "returncode": 0,
+                    "duration_ms": 0,
+                    "requested_port": requested_port or None,
+                    "effective_port": effective_legacy_port,
+                    "compose_mode": False,
+                },
+            )
+
+            emit_event(events_path, {"phase": "COMPOSE_UP", "msg": "legacy app start", "state": "start"})
+
+            init_result = run_command([sys.executable, str(DB_INIT_SCRIPT)], env=env)
+            record_step("init_db", init_result)
+            if not init_result["ok"]:
+                success = False
+                finish_compose_phase("error", "INIT_DB_FAILED")
+                return 1, report
+
+            started = time.perf_counter()
+            server_stdout_handle = context["server_stdout"].open("a", encoding="utf-8")
+            server_proc = subprocess.Popen(
+                [sys.executable, str(SERVER_SCRIPT)],
+                cwd=str(ROOT),
+                env=env,
+                stdout=server_stdout_handle,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            record_step(
+                "start_server",
+                {
+                    "ok": True,
+                    "returncode": None,
+                    "duration_ms": int((time.perf_counter() - started) * 1000),
+                    "pid": server_proc.pid,
+                },
+            )
+
             emit_event(
                 events_path,
                 {
                     "phase": "HEALTH_CHECK",
-                    "msg": f"{site_name} ok" if site_ok else f"{site_name} error",
-                    "site": site_name,
-                    "url": site_health_url,
-                    "state": "end",
-                    "ok": site_ok,
-                    "latency_ms": site_latency_ms,
-                    "error": site_error,
+                    "msg": "site1 start",
+                    "site": "site1",
+                    "url": health_url,
+                    "state": "start",
                 },
             )
-
-        record_step(
-            "health_checks",
-            {
-                "ok": True,
-                "returncode": 0,
-                "duration_ms": sum(int(item.get("latency_ms", 0)) for item in health_checks),
-                "checks": health_checks,
-            },
-        )
-        finish_compose_phase("ok")
+            health_ok, health_ms, health_error = wait_health(health_url, timeout_sec=health_timeout, server_proc=server_proc)
+            record_step(
+                "health_checks",
+                {
+                    "ok": health_ok,
+                    "returncode": 0 if health_ok else 1,
+                    "duration_ms": health_ms,
+                    "checks": [
+                        {
+                            "site": "site1",
+                            "url": health_url,
+                            "ok": health_ok,
+                            "latency_ms": health_ms,
+                            "error": health_error,
+                        }
+                    ],
+                },
+            )
+            emit_event(
+                events_path,
+                {
+                    "phase": "HEALTH_CHECK",
+                    "msg": "site1 ok" if health_ok else "site1 error",
+                    "site": "site1",
+                    "url": health_url,
+                    "state": "end",
+                    "ok": health_ok,
+                    "latency_ms": health_ms,
+                    "error": health_error,
+                },
+            )
+            if not health_ok:
+                success = False
+                finish_compose_phase("error", health_error or "HEALTH_CHECK_FAILED")
+                return 1, report
+            finish_compose_phase("ok")
 
         emit_event(
             events_path,
@@ -519,7 +799,11 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             return 1, report
         report["outcomes"]["red_success"] = bool(red_json.get("attack_blocked"))
 
-        if context["server_log"].exists():
+        if compose_mode:
+            if COMPOSE_SITE1_SERVER_LOG.exists():
+                shutil.copyfile(COMPOSE_SITE1_SERVER_LOG, context["server_log"])
+                shutil.copyfile(COMPOSE_SITE1_SERVER_LOG, context["server_site1_log"])
+        elif context["server_log"].exists():
             shutil.copyfile(context["server_log"], context["server_site1_log"])
 
         log_sources = [
@@ -558,7 +842,7 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             success = False
             return 1, report
         report["outcomes"]["blue_findings_count"] = blue_json.get("findings_count", 0)
-        report["mttd_ms"] = derive_mttd_ms(context["server_log"], context["blue_log"])
+        report["mttd_ms"] = derive_mttd_ms(context["server_site1_log"], context["blue_log"])
 
         emit_event(
             events_path,
@@ -651,16 +935,32 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             finish_compose_phase("error", "ABORTED")
 
         stop_started = time.perf_counter()
-        stop_server_gracefully(server_proc)
-        if server_stdout_handle:
-            server_stdout_handle.close()
+        if compose_mode:
+            emit_event(events_path, {"phase": "COMPOSE_DOWN", "msg": "final cleanup", "state": "start"})
+            compose_down_post = safe_compose_down(compose_file)
+            compose_down_post["duration_ms"] = int((time.perf_counter() - stop_started) * 1000)
+            record_step("compose_down_post", compose_down_post)
+            emit_event(
+                events_path,
+                {
+                    "phase": "COMPOSE_DOWN",
+                    "msg": "final cleanup done",
+                    "state": "end",
+                    "outcome": "ok" if compose_down_post.get("ok") else "warning",
+                    "returncode": compose_down_post.get("returncode"),
+                },
+            )
+        else:
+            stop_server_gracefully(server_proc)
+            if server_stdout_handle:
+                server_stdout_handle.close()
+            stop_payload = {
+                "ok": True,
+                "returncode": 0,
+                "duration_ms": int((time.perf_counter() - stop_started) * 1000),
+            }
+            record_step("stop_server", stop_payload)
 
-        stop_payload = {
-            "ok": True,
-            "returncode": 0,
-            "duration_ms": int((time.perf_counter() - stop_started) * 1000),
-        }
-        record_step("stop_server", stop_payload)
         report["step_times"]["total"] = int((time.perf_counter() - started_perf) * 1000)
         report["finished_at"] = iso_now()
         if success and report.get("status") != "PASS":
@@ -671,7 +971,7 @@ def main():
     parser = argparse.ArgumentParser(description="Run Red vs Blue pipeline in headless mode.")
     parser.add_argument("--run-id", default=None, help="Override RUN_ID. Defaults to timestamp.")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=5000)
+    parser.add_argument("--port", type=int, default=0, help="Legacy app port. Ignored in compose mode.")
     parser.add_argument("--health-timeout", type=int, default=15, help="Timeout in seconds for /health readiness.")
     parser.add_argument(
         "--pytest-args",
