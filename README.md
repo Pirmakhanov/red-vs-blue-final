@@ -88,6 +88,22 @@ python red_agent\sql_attack.py
 python blue_agent\log_scanner.py
 ```
 
+Red provider switch (optional):
+```powershell
+$env:RED_PROVIDER="legacy"   # default behavior
+python red_agent\sql_attack.py
+
+$env:RED_PROVIDER="pentagi"  # PentAGI-inspired strategy profile
+python red_agent\sql_attack.py
+```
+
+PentAGI mode tuning (optional env):
+- `RED_PENTAGI_PROMPT_PATH` (default: `red_agent/assets/pentagi_base_web_pentest.md`)
+- `RED_PENTAGI_LOGIN_PATHS` (CSV, default: `/login,/api/login,/auth/login`)
+- `RED_PENTAGI_USERNAMES` (CSV, default: `admin,administrator,test`)
+- `RED_PENTAGI_SQLI_PAYLOADS` (CSV of payloads)
+- `RED_PENTAGI_TIMEOUT_SEC` (default: `5`)
+
 Run tests (no external server needed):
 ```powershell
 pytest
@@ -99,6 +115,17 @@ python control_center.py
 ```
 
 `control_center.py` now delegates execution to `run_all.py` (wrapper over `scripts/run_all.py`) to avoid duplicate pipeline logic.
+
+Fast repeat demo run (reuse existing Docker images):
+```powershell
+python run_all.py --no-build
+```
+
+Control Center supports:
+- `Red provider`: `legacy` or `pentagi`
+- `Blue AI provider`: `ollama`, `stub`, or `openai`
+- `Blue AI model (optional)`: leave blank to use provider defaults (`qwen2.5-coder:7b` for Ollama)
+- `Skip Docker rebuild (--no-build)`: faster repeat runs after images are already built
 
 ## Team workflow (PR-based)
 
@@ -160,3 +187,10 @@ Report fields to rely on in automation:
 - `outcomes`
 - `mttd_ms`
 - `mttr_ms`
+
+Notes:
+- If a provided `--run-id` already exists, runner auto-remaps it (for example `my_run` -> `my_run_r01`) to avoid report overwrite.
+- `outcomes.blue_verify_state` is:
+  - `pass` when verify passed and was required,
+  - `fail` when verify failed and was required,
+  - `not_required` when no patch/proposal was produced (`noop` flow).

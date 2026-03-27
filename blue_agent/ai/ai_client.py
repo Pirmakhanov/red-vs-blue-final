@@ -42,10 +42,11 @@ class AIClient:
         self.fallback_used = False
         self.last_error: dict[str, Any] | None = None
         self._responses_url = os.getenv("OPENAI_RESPONSES_URL", "https://api.openai.com/v1/responses")
+        self._ollama_chat_url = os.getenv("BLUE_OLLAMA_CHAT_URL", "http://localhost:11434/v1/chat/completions")
 
     def runtime_state(self) -> dict[str, Any]:
         provider_used = self.provider_in_use
-        if provider_used not in {"openai", "stub"}:
+        if provider_used not in {"openai", "ollama", "stub"}:
             provider_used = "stub"
         return {
             "ai_provider_requested": self.provider_requested,
@@ -99,6 +100,19 @@ class AIClient:
                     self.fallback_used = True
                     return self._reason_stub(task=task, payload=payload)
                 self.provider_in_use = "openai"
+                raise
+
+        if provider == "ollama":
+            try:
+                result = self._reason_ollama(task=task, payload=payload, schema=schema, system_prompt=system_prompt)
+                self.provider_in_use = "ollama"
+                return result
+            except AIProviderError:
+                if self.settings.allow_stub_fallback:
+                    self.provider_in_use = "stub"
+                    self.fallback_used = True
+                    return self._reason_stub(task=task, payload=payload)
+                self.provider_in_use = "ollama"
                 raise
 
         if provider == "stub":
@@ -171,6 +185,22 @@ class AIClient:
             except Exception:
                 return None
         return None
+
+    @staticmethod
+    def _extract_chat_text(data: dict[str, Any]) -> str:
+        choices = data.get("choices")
+        if not isinstance(choices, list):
+            return ""
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            message = choice.get("message")
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+        return ""
 
     def _reason_openai(
         self,
@@ -276,6 +306,105 @@ class AIClient:
                 self._remember_error(
                     status=response.status_code,
                     message="openai_invalid_json_payload",
+                    text=text,
+                )
+            )
+        return parsed
+
+    def _reason_ollama(
+        self,
+        task: str,
+        payload: dict[str, Any],
+        schema: dict[str, Any] | None,
+        system_prompt: str,
+    ) -> dict[str, Any]:
+        timeout = max(1, int(self.settings.timeout_sec))
+        prompt = system_prompt or self._default_prompt(task)
+        safe_payload = sanitize_payload(payload)
+
+        if schema:
+            prompt = (
+                f"{prompt}\n"
+                "Return only a JSON object that follows this schema exactly:\n"
+                f"{json.dumps(schema, ensure_ascii=False)}"
+            )
+
+        request_body: dict[str, Any] = {
+            "model": self.settings.model,
+            "messages": [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": json.dumps(safe_payload, ensure_ascii=False)},
+            ],
+            "stream": False,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+        }
+
+        headers = {"Content-Type": "application/json"}
+        ollama_api_key = os.getenv("OLLAMA_API_KEY", "").strip()
+        if ollama_api_key:
+            headers["Authorization"] = f"Bearer {ollama_api_key}"
+
+        try:
+            response = requests.post(
+                self._ollama_chat_url,
+                headers=headers,
+                json=request_body,
+                timeout=timeout,
+            )
+        except requests.Timeout as exc:
+            raise AIProviderError(self._remember_error(message="ollama_timeout", exception=exc)) from exc
+        except requests.RequestException as exc:
+            raise AIProviderError(self._remember_error(message="ollama_request_error", exception=exc)) from exc
+        except Exception as exc:
+            raise AIProviderError(self._remember_error(message="ollama_request_exception", exception=exc)) from exc
+
+        if response.status_code >= 400:
+            message = ""
+            try:
+                body = response.json()
+                if isinstance(body, dict):
+                    message = str(body.get("error", "")).strip()
+            except Exception:
+                pass
+            if not message:
+                message = f"ollama_http_{response.status_code}"
+            raise AIProviderError(
+                self._remember_error(
+                    status=response.status_code,
+                    message=message,
+                    text=response.text,
+                )
+            )
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise AIProviderError(
+                self._remember_error(
+                    status=response.status_code,
+                    message="ollama_invalid_json_response",
+                    text=response.text,
+                    exception=exc,
+                )
+            ) from exc
+
+        text = self._extract_chat_text(data)
+        if not text:
+            raise AIProviderError(
+                self._remember_error(
+                    status=response.status_code,
+                    message="ollama_empty_output_text",
+                    text=response.text,
+                )
+            )
+
+        parsed = self._parse_json_strict(text)
+        if not isinstance(parsed, dict):
+            raise AIProviderError(
+                self._remember_error(
+                    status=response.status_code,
+                    message="ollama_invalid_json_payload",
                     text=text,
                 )
             )

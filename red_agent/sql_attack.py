@@ -6,6 +6,11 @@ from pathlib import Path
 
 import requests
 
+try:
+    from .pentagi_agent import run_pentagi_sqli_strategy
+except ImportError:
+    from pentagi_agent import run_pentagi_sqli_strategy
+
 DEFAULT_RED_LOG = Path(__file__).resolve().parent.parent / "logs" / "red.jsonl"
 SCHEMA_VERSION = "1.0.0"
 
@@ -86,8 +91,32 @@ def attack_sql_injection(base_url: str | None = None) -> dict:
     return result
 
 
+def resolve_red_provider() -> str:
+    return (os.getenv("RED_PROVIDER", "legacy") or "legacy").strip().lower()
+
+
+def run_selected_attack(base_url: str | None = None, provider: str | None = None) -> dict:
+    selected = (provider or resolve_red_provider()).strip().lower()
+    base = (base_url or os.getenv("BASE_URL", "http://127.0.0.1:5000")).rstrip("/")
+
+    if selected in {"legacy", "default", "sqli"}:
+        log_red_event("RED_PROVIDER_SELECTED", provider="legacy")
+        return attack_sql_injection(base_url=base)
+
+    if selected == "pentagi":
+        log_red_event("RED_PROVIDER_SELECTED", provider="pentagi")
+        return run_pentagi_sqli_strategy(base_url=base, log_red_event=log_red_event)
+
+    log_red_event(
+        "RED_PROVIDER_UNSUPPORTED",
+        provider_requested=selected,
+        fallback_provider="legacy",
+    )
+    return attack_sql_injection(base_url=base)
+
+
 if __name__ == "__main__":
-    attack_result = attack_sql_injection()
+    attack_result = run_selected_attack()
     print(json.dumps(attack_result, ensure_ascii=False))
 
     if attack_result.get("status_code") is None:

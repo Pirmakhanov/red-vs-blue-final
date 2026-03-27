@@ -38,18 +38,22 @@ def get_ai_settings(stage: str = "watch") -> AISettings:
     if stage_name not in {"watch", "detect", "heal"}:
         stage_name = "watch"
 
-    provider = os.getenv("BLUE_AI_PROVIDER", "openai").strip().lower() or "openai"
+    provider = os.getenv("BLUE_AI_PROVIDER", "ollama").strip().lower() or "ollama"
 
     model = os.getenv("BLUE_AI_MODEL", "").strip()
     if not model:
-        if stage_name == "heal":
-            model = "gpt-5.2"
+        if provider == "ollama":
+            model = "qwen2.5-coder:7b"
         else:
-            model = "gpt-5-mini"
+            if stage_name == "heal":
+                model = "gpt-5.2"
+            else:
+                model = "gpt-5-mini"
 
-    timeout_sec = _env_int("BLUE_AI_TIMEOUT", 8)
+    timeout_default = 20 if provider == "ollama" else 8
+    timeout_sec = _env_int("BLUE_AI_TIMEOUT", timeout_default)
     if timeout_sec <= 0:
-        timeout_sec = 8
+        timeout_sec = timeout_default
 
     return AISettings(
         enabled=_env_bool("BLUE_AI_ENABLE", True),

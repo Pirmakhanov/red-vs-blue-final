@@ -485,6 +485,18 @@ def service_host_ports(base_urls: dict[str, str]) -> dict[str, int]:
     return ports
 
 
+def collect_service_port_checks(host: str, base_urls: dict[str, str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    checks: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    for site_name, host_port in service_host_ports(base_urls).items():
+        in_use = is_port_in_use(host, host_port)
+        item = {"site": site_name, "host": host, "port": host_port, "in_use": in_use}
+        checks.append(item)
+        if in_use:
+            conflicts.append(item)
+    return checks, conflicts
+
+
 def write_command_capture(path: Path, title: str, result: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     chunks = [
@@ -557,7 +569,14 @@ def idor_status_from_proof(entries: list[Any]) -> int | None:
     return None
 
 
-def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_args: list[str]) -> tuple[int, dict]:
+def run_pipeline(
+    run_id: str,
+    host: str,
+    port: int,
+    health_timeout: int,
+    pytest_args: list[str],
+    no_build: bool = False,
+) -> tuple[int, dict]:
     started_at = iso_now()
     started_perf = time.perf_counter()
     context = build_run_context(run_id)
@@ -638,6 +657,7 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             "report_path_expected": str(context["report_path"]),
             "mode": report["mode"],
             "compose_file": str(compose_file) if compose_file else None,
+            "no_build": bool(no_build),
         },
     )
 
@@ -726,39 +746,6 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                 return 1, report
             emit_event(events_path, {"phase": "DOCKER_PRECHECK", "msg": "ok", "state": "end", "outcome": "ok"})
 
-            port_checks: list[dict[str, Any]] = []
-            conflicts: list[dict[str, Any]] = []
-            for site_name, host_port in service_host_ports(service_base_urls).items():
-                in_use = is_port_in_use(host, host_port)
-                check = {"site": site_name, "host": host, "port": host_port, "in_use": in_use}
-                port_checks.append(check)
-                if in_use:
-                    conflicts.append(check)
-                    emit_event(
-                        events_path,
-                        {
-                            "phase": "PORT_IN_USE",
-                            "msg": f"{site_name}:{host}:{host_port} occupied",
-                            "site": site_name,
-                            "host": host,
-                            "port": host_port,
-                            "error_code": f"PORT_IN_USE:{host_port}",
-                        },
-                    )
-            record_step(
-                "service_port_precheck",
-                {
-                    "ok": not conflicts,
-                    "returncode": 0 if not conflicts else 1,
-                    "duration_ms": 0,
-                    "checks": port_checks,
-                },
-            )
-            if conflicts:
-                success = False
-                finish_compose_phase("error", f"PORT_IN_USE:{conflicts[0]['port']}")
-                return 1, report
-
             emit_event(events_path, {"phase": "COMPOSE_DOWN", "msg": "startup cleanup", "state": "start"})
             compose_down_pre = safe_compose_down(compose_file, env=env)
             record_step("compose_down_pre", compose_down_pre)
@@ -773,12 +760,53 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                 },
             )
 
-            emit_event(events_path, {"phase": "COMPOSE_UP", "msg": "start", "state": "start"})
-            compose_up = run_compose_command(compose_file, ["up", "-d", "--build"], timeout=600, env=env)
+            # Run port precheck after startup cleanup to avoid false failures on stale project containers.
+            port_checks, conflicts = collect_service_port_checks(host, service_base_urls)
+            for conflict in conflicts:
+                emit_event(
+                    events_path,
+                    {
+                        "phase": "PORT_IN_USE",
+                        "msg": f"{conflict['site']}:{conflict['host']}:{conflict['port']} occupied",
+                        "site": conflict["site"],
+                        "host": conflict["host"],
+                        "port": conflict["port"],
+                        "error_code": f"PORT_IN_USE:{conflict['port']}",
+                    },
+                )
+            record_step(
+                "service_port_precheck",
+                {
+                    "ok": not conflicts,
+                    "returncode": 0 if not conflicts else 1,
+                    "duration_ms": 0,
+                    "checks": port_checks,
+                },
+            )
+            if conflicts:
+                success = False
+                finish_compose_phase("error", f"PORT_IN_USE:{conflicts[0]['port']}")
+                return 1, report
+
+            compose_up_args = ["up", "-d", "--no-build"] if no_build else ["up", "-d", "--build"]
+            emit_event(
+                events_path,
+                {
+                    "phase": "COMPOSE_UP",
+                    "msg": "start",
+                    "state": "start",
+                    "build_mode": "reuse" if no_build else "rebuild",
+                },
+            )
+            compose_up = run_compose_command(compose_file, compose_up_args, timeout=600, env=env)
             record_step("compose_up", compose_up)
             if not compose_up["ok"]:
                 success = False
-                write_command_capture(context["compose_up_error"], "docker compose up -d --build", compose_up)
+                write_command_capture(
+                    context["compose_up_error"],
+                    compose_up.get("command", f"docker compose {' '.join(compose_up_args)}"),
+                    compose_up,
+                )
                 dump_compose_debug(compose_file, context["compose_tail"], env=env)
                 record_step(
                     "compose_debug_dump",
@@ -1100,7 +1128,8 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
         blue_env.setdefault("BLUE_AI_ALLOW_STUB_FALLBACK", "1")
         blue_env["BLUE_LOG_SOURCES"] = ";".join(log_sources_used or [str(log_sources[0])])
 
-        if not os.getenv("OPENAI_API_KEY", "").strip():
+        ai_provider = str(blue_env.get("BLUE_AI_PROVIDER", "ollama")).strip().lower() or "ollama"
+        if ai_provider == "openai" and not os.getenv("OPENAI_API_KEY", "").strip():
             emit_event(
                 events_path,
                 {
@@ -1115,6 +1144,7 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                 "phase": "BLUE_ENV",
                 "msg": "env defaults applied",
                 "flags": {
+                    "BLUE_AI_PROVIDER": ai_provider,
                     "BLUE_PATCH_ENABLE": blue_env.get("BLUE_PATCH_ENABLE"),
                     "BLUE_IDOR_ENFORCE": blue_env.get("BLUE_IDOR_ENFORCE"),
                     "BLUE_AI_ALLOW_STUB_FALLBACK": blue_env.get("BLUE_AI_ALLOW_STUB_FALLBACK"),
@@ -1204,7 +1234,23 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
 
         report["outcomes"]["idor_after_block_status"] = before_block_status
         report["outcomes"]["idor_after_fix_status"] = after_fix_status
-        report["outcomes"]["blue_verify_pass"] = bool((heal_section.get("verify") or {}).get("tests_passed", False))
+
+        verify_section = heal_section.get("verify")
+        if not isinstance(verify_section, dict):
+            verify_section = {}
+        verify_tests_passed = bool(verify_section.get("tests_passed", False))
+        proposal_count = int(heal_section.get("proposal_count", 0) or 0)
+        patched_files_count = int(heal_section.get("patched_files_count", 0) or 0)
+        verify_required = proposal_count > 0 or patched_files_count > 0
+        if verify_required:
+            blue_verify_state = "pass" if verify_tests_passed else "fail"
+            blue_verify_pass = verify_tests_passed
+        else:
+            blue_verify_state = "not_required"
+            blue_verify_pass = True
+
+        report["outcomes"]["blue_verify_state"] = blue_verify_state
+        report["outcomes"]["blue_verify_pass"] = blue_verify_pass
 
         emit_event(
             events_path,
@@ -1222,9 +1268,9 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                 "phase": "BLUE_PATCH",
                 "msg": "end",
                 "state": "end",
-                "outcome": "applied" if int(heal_section.get("patched_files_count", 0) or 0) > 0 else "noop",
-                "proposal_count": heal_section.get("proposal_count"),
-                "patched_files_count": heal_section.get("patched_files_count"),
+                "outcome": "applied" if patched_files_count > 0 else "noop",
+                "proposal_count": proposal_count,
+                "patched_files_count": patched_files_count,
             },
         )
         emit_event(
@@ -1233,8 +1279,9 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
                 "phase": "BLUE_VERIFY",
                 "msg": "end",
                 "state": "end",
-                "outcome": "pass" if report["outcomes"]["blue_verify_pass"] else "fail",
+                "outcome": blue_verify_state,
                 "idor_status_after_fix": after_fix_status,
+                "verify_required": verify_required,
             },
         )
 
@@ -1266,6 +1313,27 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
             return 1, report
 
         return 0, report
+
+    except KeyboardInterrupt:
+        success = False
+        record_step(
+            "pipeline_interrupted",
+            {
+                "ok": False,
+                "returncode": 130,
+                "duration_ms": 0,
+                "error": "Interrupted by user",
+            },
+        )
+        emit_event(
+            events_path,
+            {
+                "phase": "PIPELINE_INTERRUPTED",
+                "msg": "Interrupted by user",
+                "error_code": "INTERRUPTED",
+            },
+        )
+        return 130, report
 
     except Exception as exc:
         success = False
@@ -1324,12 +1392,38 @@ def run_pipeline(run_id: str, host: str, port: int, health_timeout: int, pytest_
         report["status"] = "PASS" if success else "FAIL"
 
 
+def resolve_unique_run_id(base_run_id: str) -> str:
+    candidate = str(base_run_id or "").strip()
+    if not candidate:
+        candidate = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+    def in_use(run_id: str) -> bool:
+        run_dir = LOGS_DIR / f"run_{run_id}"
+        report_file = REPORTS_DIR / f"run_{run_id}.json"
+        return run_dir.exists() or report_file.exists()
+
+    if not in_use(candidate):
+        return candidate
+
+    suffix = 1
+    while True:
+        alt = f"{candidate}_r{suffix:02d}"
+        if not in_use(alt):
+            return alt
+        suffix += 1
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run Red vs Blue pipeline in headless mode.")
     parser.add_argument("--run-id", default=None, help="Override RUN_ID. Defaults to timestamp.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0, help="Legacy app port. Ignored in compose mode.")
     parser.add_argument("--health-timeout", type=int, default=15, help="Timeout in seconds for /health readiness.")
+    parser.add_argument(
+        "--no-build",
+        action="store_true",
+        help="Reuse existing Docker images without docker compose --build.",
+    )
     parser.add_argument(
         "--pytest-args",
         nargs=argparse.REMAINDER,
@@ -1338,13 +1432,17 @@ def main():
     )
     args = parser.parse_args()
 
-    run_id = args.run_id or datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    requested_run_id = args.run_id or datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    run_id = resolve_unique_run_id(requested_run_id)
+    if run_id != requested_run_id:
+        print(f"[RUN_ID_REMAP] requested={requested_run_id} resolved={run_id}", flush=True)
     exit_code, report = run_pipeline(
         run_id=run_id,
         host=args.host,
         port=args.port,
         health_timeout=args.health_timeout,
         pytest_args=args.pytest_args,
+        no_build=args.no_build,
     )
 
     report_path = Path(report["paths"]["report"])

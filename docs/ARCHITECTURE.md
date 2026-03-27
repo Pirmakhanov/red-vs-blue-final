@@ -26,6 +26,11 @@
 - Round report: JSON file with `schema_version`, `step_times`, `outcomes`, `mttd_ms`, `mttr_ms`.
 - Artifact locations: `logs/run_<RUN_ID>/...` and `reports/run_<RUN_ID>.json`.
 
+Red provider contract:
+- Default provider: `legacy` (`red_agent/sql_attack.py` classic SQLi check).
+- Optional provider: `pentagi` (`RED_PROVIDER=pentagi`) using PentAGI-inspired checklist profile and multi-attempt SQLi strategy.
+- Both providers return a compatible JSON summary (`request_id`, `status_code`, `result`, `attack_blocked`) so coordinator/report flow remains stable.
+
 Schemas:
 
 - `schemas/finding.schema.json`

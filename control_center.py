@@ -91,6 +91,41 @@ def make_output_field() -> ft.TextField:
         return ft.TextField(**kwargs)
 
 
+def make_red_provider_field() -> ft.Dropdown:
+    option_cls = getattr(getattr(ft, "dropdown", None), "Option", None)
+    if option_cls is None:
+        option_cls = getattr(ft, "Option", None)
+    if option_cls is None:
+        raise RuntimeError("No compatible dropdown option control found.")
+
+    options = [option_cls("legacy"), option_cls("pentagi")]
+    return ft.Dropdown(
+        label="Red provider",
+        value="legacy",
+        options=options,
+        width=180,
+    )
+
+
+def make_blue_provider_field() -> ft.Dropdown:
+    option_cls = getattr(getattr(ft, "dropdown", None), "Option", None)
+    if option_cls is None:
+        option_cls = getattr(ft, "Option", None)
+    if option_cls is None:
+        raise RuntimeError("No compatible dropdown option control found.")
+
+    options = [option_cls("ollama"), option_cls("stub"), option_cls("openai")]
+    default_value = os.getenv("BLUE_AI_PROVIDER", "ollama").strip().lower() or "ollama"
+    if default_value not in {"stub", "openai", "ollama"}:
+        default_value = "ollama"
+    return ft.Dropdown(
+        label="Blue AI provider",
+        value=default_value,
+        options=options,
+        width=180,
+    )
+
+
 def scroll_to_end_safe(control: Any):
     scroll_to_end = getattr(control, "scroll_to_end", None)
     if callable(scroll_to_end):
@@ -274,8 +309,17 @@ def main(page: ft.Page):
         hint_text="Compose uses host ports 5001/5002/5003",
         width=260,
     )
+    red_provider_input = make_red_provider_field()
+    blue_provider_input = make_blue_provider_field()
+    blue_model_input = ft.TextField(
+        label="Blue AI model (optional)",
+        value="",
+        hint_text="Blank = provider defaults (ollama: qwen2.5-coder:7b)",
+        width=230,
+    )
     health_timeout_input = ft.TextField(label="Health timeout (sec)", value="15", width=190)
     pytest_args_input = ft.TextField(label="Pytest args (optional)", value="-q", expand=True)
+    no_build_input = ft.Checkbox(label="Skip Docker rebuild (--no-build)", value=False)
 
     status = ft.Text(value="READY", color="#81C784", size=14)
     result_info = ft.Text(value="", color="#E6EAF0", size=13)
@@ -368,9 +412,6 @@ def main(page: ft.Page):
                 report_path = summary.get("report_path")
                 run_dir = ROOT / "logs" / f"run_{run_id}" if run_id else None
 
-                if run_id:
-                    run_id_input.value = str(run_id)
-
                 state["run_id"] = run_id
                 state["report_path"] = report_path
                 state["run_dir"] = str(run_dir) if run_dir else None
@@ -415,7 +456,9 @@ def main(page: ft.Page):
         if not RUNNER.exists():
             raise RuntimeError(f"Missing headless runner: {RUNNER}")
 
-        run_id = run_id_input.value.strip() or datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        raw_run_id = run_id_input.value.strip()
+        run_id = raw_run_id or datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        run_id_source = "manual" if raw_run_id else "auto"
         host = host_input.value.strip() or "127.0.0.1"
 
         port_raw = port_input.value.strip()
@@ -435,6 +478,13 @@ def main(page: ft.Page):
             raise RuntimeError("Health timeout must be an integer.") from exc
 
         pytest_args = pytest_args_input.value.strip()
+        red_provider = (red_provider_input.value or "legacy").strip().lower()
+        if red_provider not in {"legacy", "pentagi"}:
+            red_provider = "legacy"
+        blue_provider = (blue_provider_input.value or "ollama").strip().lower()
+        if blue_provider not in {"stub", "openai", "ollama"}:
+            blue_provider = "ollama"
+        blue_model = blue_model_input.value.strip()
         events_path = ROOT / "logs" / f"run_{run_id}" / "events.jsonl"
 
         cmd = [
@@ -448,6 +498,8 @@ def main(page: ft.Page):
             "--health-timeout",
             str(health_timeout),
         ]
+        if no_build_input.value:
+            cmd.append("--no-build")
         if legacy_port is not None:
             cmd.extend(["--port", str(legacy_port)])
         if pytest_args:
@@ -455,6 +507,12 @@ def main(page: ft.Page):
 
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        env["RED_PROVIDER"] = red_provider
+        env["BLUE_AI_PROVIDER"] = blue_provider
+        if blue_model:
+            env["BLUE_AI_MODEL"] = blue_model
+        else:
+            env.pop("BLUE_AI_MODEL", None)
 
         running["flag"] = True
         run_button.disabled = True
@@ -468,9 +526,14 @@ def main(page: ft.Page):
         state["run_id"] = run_id
         state["run_dir"] = str(ROOT / "logs" / f"run_{run_id}")
         result_info.value = ""
-        run_id_input.value = run_id
         set_status("RUNNING", "#FFD54F")
         append_console(f"[RUN] {' '.join(cmd)}")
+        append_console(f"[RUN] run_id_source={run_id_source} run_id={run_id}")
+        append_console(f"[RUN] red_provider={red_provider}")
+        append_console(f"[RUN] blue_provider={blue_provider}")
+        if blue_model:
+            append_console(f"[RUN] blue_model={blue_model}")
+        append_console(f"[RUN] no_build={bool(no_build_input.value)}")
         append_console(f"[RUN] events tail: {events_path}")
         page.update()
 
@@ -492,9 +555,16 @@ def main(page: ft.Page):
     )
 
     controls = ft.Row(
-        [run_id_input, host_input, port_input, health_timeout_input],
+        [run_id_input, host_input, red_provider_input, blue_provider_input, port_input, health_timeout_input],
         wrap=True,
         spacing=10,
+    )
+
+    advanced_controls = ft.Row(
+        [blue_model_input, no_build_input],
+        wrap=True,
+        spacing=16,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
     )
 
     run_button = make_button("RUN ALL", I("ROCKET_LAUNCH"), lambda e: launch(do_run_all(e)))
@@ -522,6 +592,7 @@ def main(page: ft.Page):
             [
                 header,
                 controls,
+                advanced_controls,
                 pytest_args_input,
                 action_buttons,
                 result_info,
@@ -536,6 +607,8 @@ def main(page: ft.Page):
     )
 
     append_console("Ready. RUN ALL uses run_all.py in unbuffered streaming mode.")
+    append_console("Local AI default is Ollama; leave model blank to use qwen2.5-coder:7b.")
+    append_console("Tip: use 'Skip Docker rebuild' for fast repeat demos when images are already built.")
     asyncio.create_task(ui_poller())
 
 
