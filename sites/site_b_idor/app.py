@@ -93,7 +93,7 @@ def profile_view(pid: int):
 
     # BLUE_FIX:IDOR_V1
     owner_match = str(user_id) == str(profile.owner_id)
-    if os.getenv("BLUE_IDOR_ENFORCE", "0") == "1":
+    if os.getenv("BLUE_IDOR_ENFORCE", "1") == "1":
         if owner_match is False:
             log_event("profile_view", 403, user_id=user_id, object_id=pid, owner_match=owner_match, session_id=session_id)
             return jsonify({"ok": False, "error": "forbidden"}), 403
