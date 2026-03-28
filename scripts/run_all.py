@@ -1129,6 +1129,7 @@ def run_pipeline(
         blue_env["BLUE_LOG_SOURCES"] = ";".join(log_sources_used or [str(log_sources[0])])
 
         ai_provider = str(blue_env.get("BLUE_AI_PROVIDER", "ollama")).strip().lower() or "ollama"
+        ai_profile = str(blue_env.get("BLUE_AI_PROFILE", "balanced")).strip().lower() or "balanced"
         if ai_provider == "openai" and not os.getenv("OPENAI_API_KEY", "").strip():
             emit_event(
                 events_path,
@@ -1145,6 +1146,7 @@ def run_pipeline(
                 "msg": "env defaults applied",
                 "flags": {
                     "BLUE_AI_PROVIDER": ai_provider,
+                    "BLUE_AI_PROFILE": ai_profile,
                     "BLUE_PATCH_ENABLE": blue_env.get("BLUE_PATCH_ENABLE"),
                     "BLUE_IDOR_ENFORCE": blue_env.get("BLUE_IDOR_ENFORCE"),
                     "BLUE_AI_ALLOW_STUB_FALLBACK": blue_env.get("BLUE_AI_ALLOW_STUB_FALLBACK"),
