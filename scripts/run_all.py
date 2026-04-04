@@ -607,6 +607,9 @@ def run_pipeline(
             "BLUE_OFFSET_PATH": str(context["blue_offsets"]),
         }
     )
+    env["RED_PROVIDER"] = "pentagi"
+    env["BLUE_AI_PROVIDER"] = "ollama"
+    env.setdefault("BLUE_AI_PROFILE", "balanced")
 
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,

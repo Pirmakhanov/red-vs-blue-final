@@ -111,9 +111,11 @@ Environment variables:
 - `OPENAI_API_KEY` (required for provider `openai`; never stored in repo)
 - `BLUE_AI_ENABLE=0|1` (default `1`)
 - `BLUE_AI_PROVIDER=ollama|openai|stub` (default `ollama`)
+- `BLUE_AI_PROFILE=balanced|fast-demo` (default `balanced`)
 - `BLUE_AI_MODEL=<model>` (optional override; defaults:
   - `openai`: `gpt-5-mini` for watch/detect, `gpt-5.2` for heal
-  - `ollama`: `qwen2.5-coder:7b` for local watch/detect/heal on a capable laptop)
+  - `ollama` + `balanced`: `qwen2.5-coder:7b`
+  - `ollama` + `fast-demo`: `qwen2:7b`)
 - `BLUE_OLLAMA_CHAT_URL` (optional, default `http://localhost:11434/v1/chat/completions`)
 - `OLLAMA_API_KEY` (optional, only if your local Ollama gateway requires auth)
 - `BLUE_AI_TIMEOUT` in seconds (default: `8` for `openai`, `20` for `ollama`)
@@ -159,7 +161,15 @@ python -m blue_agent.agent heal --report logs/<run_id>/blue_report.json --sugges
 
 # local Ollama mode (free/offline-friendly)
 $env:BLUE_AI_PROVIDER="ollama"
+$env:BLUE_AI_PROFILE="balanced"
 $env:BLUE_AI_MODEL="qwen2.5-coder:7b"
+$env:BLUE_OLLAMA_CHAT_URL="http://localhost:11434/v1/chat/completions"
+$env:BLUE_AI_ALLOW_STUB_FALLBACK="1"
+python -m blue_agent.agent watch --log logs/server.log
+
+# faster local demo preset
+$env:BLUE_AI_PROVIDER="ollama"
+$env:BLUE_AI_PROFILE="fast-demo"
 $env:BLUE_OLLAMA_CHAT_URL="http://localhost:11434/v1/chat/completions"
 $env:BLUE_AI_ALLOW_STUB_FALLBACK="1"
 python -m blue_agent.agent watch --log logs/server.log

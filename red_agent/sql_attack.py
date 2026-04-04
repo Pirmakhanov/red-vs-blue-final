@@ -92,7 +92,7 @@ def attack_sql_injection(base_url: str | None = None) -> dict:
 
 
 def resolve_red_provider() -> str:
-    return (os.getenv("RED_PROVIDER", "legacy") or "legacy").strip().lower()
+    return (os.getenv("RED_PROVIDER", "pentagi") or "pentagi").strip().lower()
 
 
 def run_selected_attack(base_url: str | None = None, provider: str | None = None) -> dict:
@@ -110,9 +110,10 @@ def run_selected_attack(base_url: str | None = None, provider: str | None = None
     log_red_event(
         "RED_PROVIDER_UNSUPPORTED",
         provider_requested=selected,
-        fallback_provider="legacy",
+        fallback_provider="pentagi",
     )
-    return attack_sql_injection(base_url=base)
+    log_red_event("RED_PROVIDER_SELECTED", provider="pentagi")
+    return run_pentagi_sqli_strategy(base_url=base, log_red_event=log_red_event)
 
 
 if __name__ == "__main__":

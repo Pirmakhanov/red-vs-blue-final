@@ -27,10 +27,18 @@ class AISettings:
     enabled: bool
     provider: str
     model: str
+    profile: str
     timeout_sec: int
     allow_stub_fallback: bool
     override: bool
     stage: str
+
+
+def _normalize_ai_profile(value: str | None) -> str:
+    profile = str(value or "balanced").strip().lower()
+    if profile not in {"balanced", "fast-demo"}:
+        return "balanced"
+    return profile
 
 
 def get_ai_settings(stage: str = "watch") -> AISettings:
@@ -39,11 +47,12 @@ def get_ai_settings(stage: str = "watch") -> AISettings:
         stage_name = "watch"
 
     provider = os.getenv("BLUE_AI_PROVIDER", "ollama").strip().lower() or "ollama"
+    profile = _normalize_ai_profile(os.getenv("BLUE_AI_PROFILE", "balanced"))
 
     model = os.getenv("BLUE_AI_MODEL", "").strip()
     if not model:
         if provider == "ollama":
-            model = "qwen2.5-coder:7b"
+            model = "qwen2:7b" if profile == "fast-demo" else "qwen2.5-coder:7b"
         else:
             if stage_name == "heal":
                 model = "gpt-5.2"
@@ -59,6 +68,7 @@ def get_ai_settings(stage: str = "watch") -> AISettings:
         enabled=_env_bool("BLUE_AI_ENABLE", True),
         provider=provider,
         model=model,
+        profile=profile,
         timeout_sec=timeout_sec,
         allow_stub_fallback=_env_bool("BLUE_AI_ALLOW_STUB_FALLBACK", False),
         override=_env_bool("BLUE_AI_OVERRIDE", False),

@@ -13,6 +13,7 @@ def _settings(allow_stub_fallback: bool) -> AISettings:
         enabled=True,
         provider="openai",
         model="gpt-5-mini",
+        profile="balanced",
         timeout_sec=1,
         allow_stub_fallback=allow_stub_fallback,
         override=False,
@@ -35,6 +36,7 @@ def _ollama_settings() -> AISettings:
         enabled=True,
         provider="ollama",
         model="qwen2.5-coder:7b",
+        profile="balanced",
         timeout_sec=1,
         allow_stub_fallback=False,
         override=False,
@@ -82,6 +84,7 @@ def test_get_ai_settings_keeps_openai_provider_without_key(monkeypatch: pytest.M
 def test_get_ai_settings_defaults_for_ollama(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BLUE_AI_PROVIDER", "ollama")
     monkeypatch.delenv("BLUE_AI_MODEL", raising=False)
+    monkeypatch.delenv("BLUE_AI_PROFILE", raising=False)
 
     detect_settings = get_ai_settings(stage="detect")
     heal_settings = get_ai_settings(stage="heal")
@@ -95,11 +98,26 @@ def test_get_ai_settings_defaults_for_ollama(monkeypatch: pytest.MonkeyPatch) ->
 def test_get_ai_settings_defaults_to_ollama_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BLUE_AI_PROVIDER", raising=False)
     monkeypatch.delenv("BLUE_AI_MODEL", raising=False)
+    monkeypatch.delenv("BLUE_AI_PROFILE", raising=False)
 
     settings = get_ai_settings(stage="detect")
 
     assert settings.provider == "ollama"
     assert settings.model == "qwen2.5-coder:7b"
+
+
+def test_get_ai_settings_fast_demo_profile_for_ollama(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BLUE_AI_PROVIDER", "ollama")
+    monkeypatch.setenv("BLUE_AI_PROFILE", "fast-demo")
+    monkeypatch.delenv("BLUE_AI_MODEL", raising=False)
+    monkeypatch.delenv("BLUE_AI_TIMEOUT", raising=False)
+
+    settings = get_ai_settings(stage="detect")
+
+    assert settings.provider == "ollama"
+    assert settings.profile == "fast-demo"
+    assert settings.model == "qwen2:7b"
+    assert settings.timeout_sec == 20
 
 
 def test_ollama_provider_works_without_openai_key(monkeypatch: pytest.MonkeyPatch) -> None:

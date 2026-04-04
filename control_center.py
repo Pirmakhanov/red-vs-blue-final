@@ -171,10 +171,10 @@ def make_red_provider_field() -> ft.Dropdown:
     if option_cls is None:
         raise RuntimeError("No compatible dropdown option control found.")
 
-    options = [option_cls("legacy"), option_cls("pentagi")]
+    options = [option_cls("pentagi")]
     return ft.Dropdown(
         label="Red provider",
-        value="legacy",
+        value="pentagi",
         options=options,
         width=180,
     )
@@ -187,10 +187,8 @@ def make_blue_provider_field() -> ft.Dropdown:
     if option_cls is None:
         raise RuntimeError("No compatible dropdown option control found.")
 
-    options = [option_cls("ollama"), option_cls("stub"), option_cls("openai")]
-    default_value = os.getenv("BLUE_AI_PROVIDER", "ollama").strip().lower() or "ollama"
-    if default_value not in {"stub", "openai", "ollama"}:
-        default_value = "ollama"
+    options = [option_cls("ollama")]
+    default_value = "ollama"
     return ft.Dropdown(
         label="Blue AI provider",
         value=default_value,
@@ -1177,7 +1175,7 @@ def main(page: ft.Page):
             lines.append("Dashboard ready. Launch a run to see incident response progress.")
         else:
             scenario_intro = (
-                f"Scenario launched with Red provider '{summary['red_provider'] or 'legacy'}' "
+                f"Scenario launched with Red provider '{summary['red_provider'] or 'pentagi'}' "
                 f"and Blue provider '{summary['blue_provider'] or 'ollama'}'"
             )
             if summary["blue_profile"]:
@@ -1659,12 +1657,8 @@ def main(page: ft.Page):
             raise RuntimeError("Health timeout must be an integer.") from exc
 
         pytest_args = pytest_args_input.value.strip()
-        red_provider = (red_provider_input.value or "legacy").strip().lower()
-        if red_provider not in {"legacy", "pentagi"}:
-            red_provider = "legacy"
-        blue_provider = (blue_provider_input.value or "ollama").strip().lower()
-        if blue_provider not in {"stub", "openai", "ollama"}:
-            blue_provider = "ollama"
+        red_provider = "pentagi"
+        blue_provider = "ollama"
         blue_profile = (blue_profile_input.value or "balanced").strip().lower()
         if blue_profile not in {"balanced", "fast-demo"}:
             blue_profile = "balanced"

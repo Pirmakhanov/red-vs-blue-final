@@ -124,6 +124,7 @@ python run_all.py --no-build
 Control Center supports:
 - `Red provider`: `legacy` or `pentagi`
 - `Blue AI provider`: `ollama`, `stub`, or `openai`
+- `Blue AI speed`: `balanced` (default, `qwen2.5-coder:7b`) or `fast-demo` (`qwen2:7b`)
 - `Blue AI model (optional)`: leave blank to use provider defaults (`qwen2.5-coder:7b` for Ollama)
 - `Skip Docker rebuild (--no-build)`: faster repeat runs after images are already built
 
