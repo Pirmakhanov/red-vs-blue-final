@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import json
 import os
 import queue
@@ -33,6 +33,19 @@ except ModuleNotFoundError as exc:
 
 ICONS = getattr(ft, "icons", None) or getattr(ft, "Icons", None)
 
+STATUS_RU = {
+    "READY": "ГОТОВО",
+    "RUNNING": "ВЫПОЛНЯЕТСЯ",
+    "PASS": "УСПЕХ",
+    "FAIL": "ОШИБКА",
+    "IDLE": "ОЖИДАНИЕ",
+    "DONE": "ЗАВЕРШЕНО",
+    "FAILED": "СБОЙ",
+    "DETECTING": "ОБНАРУЖЕНИЕ",
+    "BLOCKING": "БЛОКИРОВКА",
+    "PATCHING": "ИСПРАВЛЕНИЕ",
+    "VERIFYING": "ПРОВЕРКА",
+}
 
 def I(name: str):
     if ICONS is None:
@@ -164,6 +177,16 @@ def make_output_field(
         return ft.TextField(**kwargs)
 
 
+def make_progress_bar(value: float = 0.0):
+    base_kwargs = {"value": value, "color": "#FFD54F", "bgcolor": "#243244"}
+    for extra_kwargs in ({"bar_height": 10}, {}):
+        try:
+            return ft.ProgressBar(**(base_kwargs | extra_kwargs))
+        except TypeError:
+            continue
+    return ft.ProgressBar(**base_kwargs)
+
+
 def make_red_provider_field() -> ft.Dropdown:
     option_cls = getattr(getattr(ft, "dropdown", None), "Option", None)
     if option_cls is None:
@@ -173,12 +196,11 @@ def make_red_provider_field() -> ft.Dropdown:
 
     options = [option_cls("pentagi")]
     return ft.Dropdown(
-        label="Red provider",
+        label="Провайдер Red",
         value="pentagi",
         options=options,
         width=180,
     )
-
 
 def make_blue_provider_field() -> ft.Dropdown:
     option_cls = getattr(getattr(ft, "dropdown", None), "Option", None)
@@ -190,12 +212,11 @@ def make_blue_provider_field() -> ft.Dropdown:
     options = [option_cls("ollama")]
     default_value = "ollama"
     return ft.Dropdown(
-        label="Blue AI provider",
+        label="AI-провайдер Blue",
         value=default_value,
         options=options,
         width=180,
     )
-
 
 def make_blue_profile_field() -> ft.Dropdown:
     option_cls = getattr(getattr(ft, "dropdown", None), "Option", None)
@@ -209,31 +230,29 @@ def make_blue_profile_field() -> ft.Dropdown:
     if default_value not in {"balanced", "fast-demo"}:
         default_value = "balanced"
     return ft.Dropdown(
-        label="Blue AI speed",
+        label="Скорость Blue AI",
         value=default_value,
         options=options,
         width=170,
     )
 
-
 PHASE_LABELS = {
-    "RUN_START": "Initializing run",
-    "DOCKER_PRECHECK": "Docker precheck",
-    "COMPOSE_DOWN": "Compose cleanup",
-    "COMPOSE_UP": "Compose startup",
-    "HEALTH_CHECK": "Health check",
-    "RED": "Red attack",
-    "BLUE_CONFIG": "Blue log setup",
-    "BLUE_ENV": "Blue environment setup",
-    "BLUE_DETECT": "Blue detect",
-    "BLUE_PATCH": "Blue patch analysis",
-    "BLUE_VERIFY": "Blue verify",
-    "BLUE_BLOCK": "Blue block decision",
-    "TESTS": "Pytest validation",
-    "REPORT": "Writing report",
-    "RUN_END": "Completed",
+    "RUN_START": "Инициализация запуска",
+    "DOCKER_PRECHECK": "Проверка Docker",
+    "COMPOSE_DOWN": "Очистка Compose",
+    "COMPOSE_UP": "Запуск Compose",
+    "HEALTH_CHECK": "Проверка доступности",
+    "RED": "Атака Red",
+    "BLUE_CONFIG": "Настройка логов Blue",
+    "BLUE_ENV": "Подготовка окружения Blue",
+    "BLUE_DETECT": "Обнаружение Blue",
+    "BLUE_PATCH": "Анализ исправлений Blue",
+    "BLUE_VERIFY": "Проверка Blue",
+    "BLUE_BLOCK": "Блокировка Blue",
+    "TESTS": "Проверка pytest",
+    "REPORT": "Формирование отчёта",
+    "RUN_END": "Завершение запуска",
 }
-
 
 def parse_event_ts(payload: dict[str, Any]) -> datetime | None:
     raw = payload.get("ts")
@@ -289,9 +308,9 @@ def scroll_to_end_safe(control: Any):
 
 
 async def _copy_to_clipboard(page: ft.Page, text: str, label: str):
-    message = f"{label} copied"
+    message = f"Скопировано: {label.lower()}"
     if not text or not text.strip():
-        message = f"{label}: nothing to copy"
+        message = f"Нечего копировать: {label.lower()}"
     else:
         await ft.Clipboard().set(text)
 
@@ -307,7 +326,6 @@ async def _copy_to_clipboard(page: ft.Page, text: str, label: str):
             page.snack_bar = snack
             page.snack_bar.open = True
     page.update()
-
 
 def format_action(event: dict[str, Any]) -> str:
     phase = str(event.get("phase") or event.get("event") or "EVENT")
@@ -349,20 +367,17 @@ def build_top_controls(
     config_rows: list[ft.Control],
     buttons_row: ft.Control,
     result_info: ft.Control,
-    progress_row: ft.Control,
+    progress_row: ft.Control | None,
 ) -> ft.Container:
+    content_items = [header, *config_rows, buttons_row, result_info]
+    if progress_row is not None:
+        content_items.append(progress_row)
     return ft.Container(
         content=ft.Column(
-            [
-                header,
-                *config_rows,
-                buttons_row,
-                result_info,
-                progress_row,
-            ],
-            spacing=12,
+            content_items,
+            spacing=10,
         ),
-        padding=16,
+        padding=14,
         border_radius=18,
         bgcolor="#101826",
         border=border_all(1, "#223248"),
@@ -379,9 +394,12 @@ def build_activity_panel(
     step_text: ft.Text,
     detail_text: ft.Text,
     feed_view: ft.TextField,
+    width: int | None = None,
+    expand: bool = False,
 ) -> ft.Container:
     return ft.Container(
-        expand=True,
+        width=width,
+        expand=expand,
         padding=16,
         border_radius=18,
         bgcolor="#101826",
@@ -413,11 +431,10 @@ def build_activity_panel(
                 ),
                 step_text,
                 detail_text,
-                ft.Text("Timeline", size=12, weight=ft.FontWeight.W_600, color=accent_color),
+                ft.Text("Хронология", size=12, weight=ft.FontWeight.W_600, color=accent_color),
                 ft.Container(
                     content=feed_view,
-                    expand=True,
-                    height=300,
+                    height=320,
                     padding=8,
                     border_radius=14,
                     bgcolor="#0B1220",
@@ -425,10 +442,80 @@ def build_activity_panel(
                 ),
             ],
             spacing=12,
-            expand=True,
         ),
     )
 
+
+def build_progress_panel(
+    *,
+    status_badge: ft.Container,
+    progress_value_text: ft.Text,
+    progress_bar: ft.Control,
+    step_text: ft.Text,
+    detail_text: ft.Text,
+    checklist_text: ft.Text,
+    feed_view: ft.TextField,
+    width: int | None = None,
+    expand: bool = False,
+) -> ft.Container:
+    return ft.Container(
+        width=width,
+        expand=expand,
+        padding=16,
+        border_radius=18,
+        bgcolor="#101826",
+        border=border_all(1, "#223248"),
+        content=ft.Column(
+            [
+                ft.Row(
+                    [
+                        ft.Column(
+                            [
+                                ft.Text("Ход выполнения", size=18, weight=ft.FontWeight.BOLD, color="#E6EAF0"),
+                                ft.Text(
+                                    "Текущий этап запуска, состояние пайплайна и ключевые системные вехи.",
+                                    size=12,
+                                    color="#9FB3C8",
+                                ),
+                            ],
+                            spacing=2,
+                            expand=True,
+                        ),
+                        status_badge,
+                    ],
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                progress_value_text,
+                progress_bar,
+                step_text,
+                detail_text,
+                ft.Container(
+                    content=ft.Column(
+                        [
+                            ft.Text("Контрольные этапы", size=12, weight=ft.FontWeight.W_600, color="#FFD54F"),
+                            checklist_text,
+                        ],
+                        spacing=8,
+                    ),
+                    padding=12,
+                    border_radius=14,
+                    bgcolor="#0B1220",
+                    border=border_all(1, "#1E2A3A"),
+                ),
+                ft.Text("Системная лента", size=12, weight=ft.FontWeight.W_600, color="#FFD54F"),
+                ft.Container(
+                    content=feed_view,
+                    height=180,
+                    padding=8,
+                    border_radius=14,
+                    bgcolor="#0B1220",
+                    border=border_all(1, "#1E2A3A"),
+                ),
+            ],
+            spacing=12,
+        ),
+    )
 
 def build_summary_panel(
     *,
@@ -447,9 +534,9 @@ def build_summary_panel(
                     [
                         ft.Column(
                             [
-                                ft.Text("Incident Summary", size=18, weight=ft.FontWeight.BOLD, color="#E6EAF0"),
+                                ft.Text("Сводка инцидента", size=18, weight=ft.FontWeight.BOLD, color="#E6EAF0"),
                                 ft.Text(
-                                    "Human-readable narrative of what Red attempted and how Blue responded.",
+                                    "Понятное текстовое описание того, что делал Red и как отреагировал Blue.",
                                     size=12,
                                     color="#9FB3C8",
                                 ),
@@ -476,7 +563,6 @@ def build_summary_panel(
         ),
     )
 
-
 def build_debug_section(
     *,
     toggle_button: ft.Control,
@@ -496,7 +582,7 @@ def build_debug_section(
             [
                 ft.Row(
                     [
-                        ft.Text("Raw Actions", size=13, weight=ft.FontWeight.W_600, color="#64B5F6"),
+                        ft.Text("Сырые события", size=13, weight=ft.FontWeight.W_600, color="#64B5F6"),
                         ft.Container(expand=True),
                         copy_actions_button,
                     ],
@@ -519,7 +605,7 @@ def build_debug_section(
             [
                 ft.Row(
                     [
-                        ft.Text("Raw Console", size=13, weight=ft.FontWeight.W_600, color="#64B5F6"),
+                        ft.Text("Сырая консоль", size=13, weight=ft.FontWeight.W_600, color="#64B5F6"),
                         ft.Container(expand=True),
                         copy_console_button,
                     ],
@@ -552,9 +638,9 @@ def build_debug_section(
                     [
                         ft.Column(
                             [
-                                ft.Text("Debug Logs", size=18, weight=ft.FontWeight.BOLD, color="#E6EAF0"),
+                                ft.Text("Отладочные логи", size=18, weight=ft.FontWeight.BOLD, color="#E6EAF0"),
                                 ft.Text(
-                                    "Raw event stream and console output for technical diagnosis.",
+                                    "Сырый поток событий и вывод консоли для технической диагностики.",
                                     size=12,
                                     color="#9FB3C8",
                                 ),
@@ -572,7 +658,6 @@ def build_debug_section(
             spacing=12,
         ),
     )
-
 
 def load_json_if_exists(path: str | Path | None) -> dict[str, Any]:
     if not path:
@@ -599,16 +684,15 @@ def abbreviate_path(value: str | None) -> str:
 def scenario_label(scenario_id: str | None) -> str:
     raw = str(scenario_id or "").strip().upper()
     mapping = {
-        "SQLI_LOGIN_BYPASS": "SQLi login bypass attempt",
-        "IDOR_PROFILE_CROSS_USER": "IDOR profile access attempt",
-        "BUSINESS_LOGIC_ABUSE": "Business logic abuse attempt",
+        "SQLI_LOGIN_BYPASS": "Попытка SQLi-обхода входа",
+        "IDOR_PROFILE_CROSS_USER": "Попытка IDOR-доступа к профилю",
+        "BUSINESS_LOGIC_ABUSE": "Попытка злоупотребления бизнес-логикой",
     }
     if raw in mapping:
         return mapping[raw]
     if not raw:
-        return "Attack activity"
+        return "Атакующее действие"
     return raw.replace("_", " ").title()
-
 
 def normalize_event(payload: dict[str, Any]) -> dict[str, Any]:
     phase = str(payload.get("phase") or payload.get("event") or "EVENT").strip().upper() or "EVENT"
@@ -658,14 +742,13 @@ def render_red_event(event: dict[str, Any]) -> str:
     scenario = scenario_label(event.get("scenario_id"))
 
     if phase == "RED" and state == "start":
-        return f"{scenario} started."
+        return f"{scenario} началась."
     if phase == "RED" and state == "end":
         if outcome:
             outcome_text = outcome.replace("_", " ").lower()
-            return f"{scenario} finished with outcome: {outcome_text}."
-        return f"{scenario} finished."
+            return f"{scenario} завершена с результатом: {outcome_text}."
+        return f"{scenario} завершена."
     return describe_event(event["raw"])
-
 
 def render_blue_event(event: dict[str, Any]) -> str:
     phase = event["phase"]
@@ -675,30 +758,29 @@ def render_blue_event(event: dict[str, Any]) -> str:
     if phase == "BLUE_CONFIG":
         sources = event["raw"].get("log_sources") or []
         if sources:
-            return f"Blue connected {len(sources)} log source(s) for analysis."
-        return "Blue initialized log sources."
+            return f"Blue подключил {len(sources)} источник(ов) логов для анализа."
+        return "Blue инициализировал источники логов."
     if phase == "BLUE_ENV":
-        return "Blue environment prepared."
+        return "Окружение Blue подготовлено."
     if phase == "BLUE_DETECT" and state == "start":
-        return "Detection phase started."
+        return "Этап обнаружения начался."
     if phase == "BLUE_DETECT" and state == "end":
-        return "Blue finished detection and produced findings." if outcome == "ok" else "Blue detection finished."
+        return "Blue завершил обнаружение и сформировал находки." if outcome == "ok" else "Этап обнаружения завершён."
     if phase == "BLUE_BLOCK" and state == "end":
-        return "Blue evaluated defensive block actions."
+        return "Blue оценил и применил защитные блокировки."
     if phase == "BLUE_PATCH" and state == "start":
-        return "Blue started remediation analysis."
+        return "Blue начал анализ исправлений."
     if phase == "BLUE_PATCH" and state == "end":
         if outcome == "noop":
-            return "No patch was required for this run."
-        return f"Patch analysis finished with outcome: {outcome or 'unknown'}."
+            return "Для этого запуска исправление не потребовалось."
+        return f"Этап исправления завершён с результатом: {outcome or 'неизвестно'}."
     if phase == "BLUE_VERIFY" and state == "start":
-        return "Verification stage started."
+        return "Этап проверки начался."
     if phase == "BLUE_VERIFY" and state == "end":
         if outcome == "not_required":
-            return "Verification was not required because no patch was applied."
-        return f"Verification finished with outcome: {outcome or 'unknown'}."
+            return "Проверка не потребовалась, потому что исправление не применялось."
+        return f"Этап проверки завершён с результатом: {outcome or 'неизвестно'}."
     return describe_event(event["raw"])
-
 
 def render_system_event(event: dict[str, Any]) -> str:
     phase = event["phase"]
@@ -706,24 +788,23 @@ def render_system_event(event: dict[str, Any]) -> str:
     outcome = event["outcome"]
 
     if phase == "RUN_START":
-        return "Run started."
+        return "Запуск начался."
     if phase == "COMPOSE_UP" and state == "start":
-        return "Docker services are starting."
+        return "Docker-сервисы запускаются."
     if phase == "COMPOSE_UP" and state == "end":
-        return "Docker services are ready." if outcome == "ok" else f"Compose startup failed: {event.get('error') or outcome or 'unknown error'}."
+        return "Docker-сервисы готовы." if outcome == "ok" else f"Запуск Compose завершился ошибкой: {event.get('error') or outcome or 'неизвестная ошибка'}."
     if phase == "HEALTH_CHECK" and state == "end":
-        site = event.get("site") or "service"
+        site = event.get("site") or "сервис"
         if event["raw"].get("ok"):
-            return f"{site} passed health check."
-        return f"{site} health check failed."
+            return f"{site} успешно прошёл проверку доступности."
+        return f"{site} не прошёл проверку доступности."
     if phase == "TESTS" and state == "end":
-        return "Pytest validation passed." if outcome == "pass" else "Pytest validation failed."
+        return "Тесты pytest прошли успешно." if outcome == "pass" else "Тесты pytest завершились ошибкой."
     if phase == "REPORT":
-        return "Final report written."
+        return "Итоговый отчёт сформирован."
     if phase == "RUN_END":
-        return f"Run finished with status: {event['raw'].get('status') or outcome or 'unknown'}."
+        return f"Запуск завершён со статусом: {event['raw'].get('status') or outcome or 'неизвестно'}."
     return describe_event(event["raw"])
-
 
 def stream_events_file(
     events_path: Path,
@@ -830,7 +911,7 @@ def run_pipeline_subprocess(
 
 
 def main(page: ft.Page):
-    page.title = "Red vs Blue Control Center"
+    page.title = "Центр управления Red vs Blue"
     page.theme_mode = ft.ThemeMode.DARK
     page.window_width = 1380
     page.window_height = 980
@@ -848,7 +929,7 @@ def main(page: ft.Page):
         "run_id": None,
         "run_started_at": None,
         "active_phases": {},
-        "last_step_label": "Idle",
+        "last_step_label": "Ожидание",
         "elapsed_label": "00:00",
         "diagnostics_path": None,
     }
@@ -856,8 +937,8 @@ def main(page: ft.Page):
         "red": {
             "status": "IDLE",
             "active_count": 0,
-            "step": "Waiting for Red activity",
-            "detail": "No attack activity yet.",
+            "step": "Ожидание активности Red",
+            "detail": "Пока нет атакующей активности.",
             "scenarios": [],
             "outcomes": {},
             "started": False,
@@ -865,13 +946,31 @@ def main(page: ft.Page):
         "blue": {
             "status": "IDLE",
             "active_phases": {},
-            "step": "Waiting for Blue response",
+            "step": "Ожидание реакции Blue",
             "log_sources": [],
-            "block_text": "No defensive action applied yet.",
-            "patch_text": "No remediation activity yet.",
-            "verify_text": "Verification not started.",
-            "detail": "Blue is idle.",
+            "block_text": "Защитные действия пока не применялись.",
+            "patch_text": "Исправления пока не выполнялись.",
+            "verify_text": "Проверка ещё не запускалась.",
+            "detail": "Blue пока бездействует.",
             "started": False,
+        },
+        "system": {
+            "status": "READY",
+            "step": "Ожидание запуска",
+            "detail": "Нажмите «Запустить всё», чтобы запустить полный демонстрационный пайплайн.",
+            "progress_value": 0.0,
+            "progress_label": "0% выполнено",
+            "checklist_lines": [],
+            "docker_ready": False,
+            "services_ready": False,
+            "red_done": False,
+            "blue_detect_done": False,
+            "blue_block_done": False,
+            "blue_patch_done": False,
+            "blue_verify_done": False,
+            "tests_done": False,
+            "report_done": False,
+            "run_done": False,
         },
         "summary": {
             "started": False,
@@ -896,57 +995,66 @@ def main(page: ft.Page):
             "artifact_loaded_for": None,
             "ai_provider_used": "",
             "ai_model": "",
+            "docker_ready": False,
+            "block_stage_done": False,
         },
     }
-    buffers: dict[str, list[str]] = {"console": [], "actions": [], "red": [], "blue": []}
+    buffers: dict[str, list[str]] = {"console": [], "actions": [], "red": [], "blue": [], "system": []}
 
     console_queue: queue.Queue[str] = queue.Queue()
     actions_queue: queue.Queue[dict[str, Any]] = queue.Queue()
     done_queue: queue.Queue[dict[str, Any]] = queue.Queue()
 
-    run_id_input = ft.TextField(label="RUN_ID (optional)", value="", width=240)
-    host_input = ft.TextField(label="Host", value="127.0.0.1", width=150)
+    run_id_input = ft.TextField(label="RUN_ID (необязательно)", value="", width=240)
+    host_input = ft.TextField(label="Хост", value="127.0.0.1", width=150)
     port_input = ft.TextField(
-        label="Base port (legacy)",
+        label="Базовый порт (legacy)",
         value="",
-        hint_text="Compose uses host ports 5001/5002/5003",
+        hint_text="Compose использует host-порты 5001/5002/5003",
         width=230,
     )
     red_provider_input = make_red_provider_field()
     blue_provider_input = make_blue_provider_field()
     blue_profile_input = make_blue_profile_field()
     blue_model_input = ft.TextField(
-        label="Blue AI model (optional)",
+        label="Модель Blue AI (необязательно)",
         value="",
-        hint_text="Blank = provider defaults (balanced: qwen2.5-coder:7b, fast-demo: qwen2:7b)",
+        hint_text="Пусто = значения по умолчанию провайдера (balanced: qwen2.5-coder:7b, fast-demo: qwen2:7b)",
         width=260,
     )
-    health_timeout_input = ft.TextField(label="Health timeout (sec)", value="15", width=170)
-    pytest_args_input = ft.TextField(label="Pytest args", value="-q", expand=True)
-    no_build_input = ft.Checkbox(label="Skip Docker rebuild (--no-build)", value=False)
+    health_timeout_input = ft.TextField(label="Таймаут health-check (сек)", value="15", width=170)
+    pytest_args_input = ft.TextField(label="Аргументы pytest", value="-q", expand=True)
+    no_build_input = ft.Checkbox(label="Пропустить пересборку Docker (--no-build)", value=False)
 
     status_badge, status_text = make_status_badge("READY", "#183021", text_color="#81C784")
     red_badge, red_badge_text = make_status_badge("IDLE", "#3A2323", text_color="#FFAB91")
     blue_badge, blue_badge_text = make_status_badge("IDLE", "#1E2F48", text_color="#90CAF9")
+    progress_badge, progress_badge_text = make_status_badge("READY", "#2E2410", text_color="#FFD54F")
 
-    result_info = ft.Text(value="Run artifacts will appear here after execution.", color="#9FB3C8", size=13, selectable=True)
-    current_step_info = ft.Text(value="Current step: idle", color="#FFD54F", size=13, selectable=True)
-    elapsed_info = ft.Text(value="Elapsed: 00:00", color="#90CAF9", size=13)
-    red_step_text = ft.Text("Current step: waiting for Red activity", color="#F4B39A", size=14, weight=ft.FontWeight.W_600)
-    red_detail_text = ft.Text("No attack activity yet.", color="#C9D4E0", size=12)
-    blue_step_text = ft.Text("Current step: waiting for Blue response", color="#9CD6FF", size=14, weight=ft.FontWeight.W_600)
-    blue_detail_text = ft.Text("Blue is idle.", color="#C9D4E0", size=12)
-    summary_meta_text = ft.Text("Run metadata will appear here.", color="#9FB3C8", size=12, selectable=True)
+    result_info = ft.Text(value="Артефакты запуска появятся здесь после выполнения.", color="#9FB3C8", size=13, selectable=True)
+    current_step_info = ft.Text(value="Текущий шаг: ожидание", color="#FFD54F", size=13, selectable=True)
+    elapsed_info = ft.Text(value="Время: 00:00", color="#90CAF9", size=13)
+    red_step_text = ft.Text("Текущий шаг: ожидание активности Red", color="#F4B39A", size=14, weight=ft.FontWeight.W_600)
+    red_detail_text = ft.Text("Пока нет атакующей активности.", color="#C9D4E0", size=12)
+    blue_step_text = ft.Text("Текущий шаг: ожидание реакции Blue", color="#9CD6FF", size=14, weight=ft.FontWeight.W_600)
+    blue_detail_text = ft.Text("Blue пока бездействует.", color="#C9D4E0", size=12)
+    progress_value_text = ft.Text("0% выполнено", color="#FFD54F", size=14, weight=ft.FontWeight.W_600)
+    progress_step_text = ft.Text("Текущий этап: ожидание запуска", color="#E6EAF0", size=14, weight=ft.FontWeight.W_600)
+    progress_detail_text = ft.Text("Пайплайн ещё не запущен.", color="#C9D4E0", size=12)
+    progress_checklist_text = ft.Text("", color="#C9D4E0", size=12, selectable=True)
+    summary_meta_text = ft.Text("Метаданные запуска появятся здесь.", color="#9FB3C8", size=12, selectable=True)
+    progress_bar = make_progress_bar(0)
 
     red_view = make_output_field(font_family=None, size=13, bgcolor="#0B1220", border_color="#0B1220")
     blue_view = make_output_field(font_family=None, size=13, bgcolor="#0B1220", border_color="#0B1220")
+    system_view = make_output_field(font_family=None, size=13, bgcolor="#0B1220", border_color="#0B1220")
     summary_view = make_output_field(font_family=None, size=14, bgcolor="#0B1220", border_color="#0B1220")
     console_view = make_output_field(bgcolor="#0B1220", border_color="#0B1220")
     actions_view = make_output_field(bgcolor="#0B1220", border_color="#0B1220")
     debug_body = ft.Container(visible=False)
 
-    open_report_button = make_button("Open report", I("DESCRIPTION"), lambda e: open_report())
-    open_folder_button = make_button("Open run folder", I("FOLDER_OPEN"), lambda e: open_run_folder())
+    open_report_button = make_button("Открыть отчёт", I("DESCRIPTION"), lambda e: open_report())
+    open_folder_button = make_button("Открыть папку запуска", I("FOLDER_OPEN"), lambda e: open_run_folder())
     open_report_button.disabled = True
     open_folder_button.disabled = True
 
@@ -977,8 +1085,11 @@ def main(page: ft.Page):
     def append_blue_event(line: str):
         append_buffer_line("blue", blue_view, line, limit=120)
 
+    def append_system_event(line: str):
+        append_buffer_line("system", system_view, line, limit=120)
+
     def set_status(text: str, badge_color: str, *, text_color: str = "#E6EAF0"):
-        set_badge(status_badge, status_text, text, badge_color, text_color=text_color)
+        set_badge(status_badge, status_text, STATUS_RU.get(text, text), badge_color, text_color=text_color)
 
     def set_red_status(text: str):
         palette = {
@@ -988,7 +1099,7 @@ def main(page: ft.Page):
             "FAILED": ("#4D1F24", "#EF9A9A"),
         }
         bgcolor, text_color = palette.get(text, ("#3A2323", "#FFAB91"))
-        set_badge(red_badge, red_badge_text, text, bgcolor, text_color=text_color)
+        set_badge(red_badge, red_badge_text, STATUS_RU.get(text, text), bgcolor, text_color=text_color)
 
     def set_blue_status(text: str):
         palette = {
@@ -1001,15 +1112,25 @@ def main(page: ft.Page):
             "FAILED": ("#4D1F24", "#EF9A9A"),
         }
         bgcolor, text_color = palette.get(text, ("#1E2F48", "#90CAF9"))
-        set_badge(blue_badge, blue_badge_text, text, bgcolor, text_color=text_color)
+        set_badge(blue_badge, blue_badge_text, STATUS_RU.get(text, text), bgcolor, text_color=text_color)
+
+    def set_progress_status(text: str):
+        palette = {
+            "READY": ("#2E2410", "#FFD54F"),
+            "RUNNING": ("#3A2E12", "#FFD54F"),
+            "PASS": ("#183622", "#81C784"),
+            "FAIL": ("#4D1F24", "#EF9A9A"),
+        }
+        bgcolor, text_color = palette.get(text, ("#2E2410", "#FFD54F"))
+        set_badge(progress_badge, progress_badge_text, STATUS_RU.get(text, text), bgcolor, text_color=text_color)
 
     def set_runtime_snapshot(step_label: str | None = None, elapsed_label: str | None = None):
         if step_label is not None:
             state["last_step_label"] = step_label
-            current_step_info.value = f"Current step: {step_label}"
+            current_step_info.value = f"Текущий шаг: {step_label}"
         if elapsed_label is not None:
             state["elapsed_label"] = elapsed_label
-            elapsed_info.value = f"Elapsed: {elapsed_label}"
+            elapsed_info.value = f"Время: {elapsed_label}"
 
     def refresh_runtime_status() -> bool:
         changed = False
@@ -1019,12 +1140,12 @@ def main(page: ft.Page):
                 active_phases.values(),
                 key=lambda item: item.get("started_at") or datetime.min,
             )
-            active_label = " | ".join(str(item.get("label") or "Working") for item in ordered)
+            active_label = " | ".join(str(item.get("label") or "Выполнение") for item in ordered)
         else:
-            active_label = str(state.get("last_step_label") or "Idle")
+            active_label = str(state.get("last_step_label") or "Ожидание")
 
-        if current_step_info.value != f"Current step: {active_label}":
-            current_step_info.value = f"Current step: {active_label}"
+        if current_step_info.value != f"Текущий шаг: {active_label}":
+            current_step_info.value = f"Текущий шаг: {active_label}"
             changed = True
 
         started_at = state.get("run_started_at")
@@ -1033,8 +1154,8 @@ def main(page: ft.Page):
         else:
             elapsed_label = "00:00"
 
-        if elapsed_info.value != f"Elapsed: {elapsed_label}":
-            elapsed_info.value = f"Elapsed: {elapsed_label}"
+        if elapsed_info.value != f"Время: {elapsed_label}":
+            elapsed_info.value = f"Время: {elapsed_label}"
             state["elapsed_label"] = elapsed_label
             changed = True
         return changed
@@ -1080,14 +1201,14 @@ def main(page: ft.Page):
         state["run_dir"] = str(ROOT / "logs" / f"run_{run_id}")
         state["run_started_at"] = datetime.now()
         state["active_phases"] = {}
-        state["last_step_label"] = "Starting run"
+        state["last_step_label"] = "Запуск стенда"
         state["diagnostics_path"] = None
 
         dashboard_state["red"] = {
             "status": "IDLE",
             "active_count": 0,
-            "step": "Waiting for Red activity",
-            "detail": "No attack activity yet.",
+            "step": "Ожидание активности Red",
+            "detail": "Пока нет атакующей активности.",
             "scenarios": [],
             "outcomes": {},
             "started": False,
@@ -1095,13 +1216,31 @@ def main(page: ft.Page):
         dashboard_state["blue"] = {
             "status": "IDLE",
             "active_phases": {},
-            "step": "Waiting for Blue response",
+            "step": "Ожидание реакции Blue",
             "log_sources": [],
-            "block_text": "No defensive action applied yet.",
-            "patch_text": "No remediation activity yet.",
-            "verify_text": "Verification not started.",
-            "detail": "Blue is idle.",
+            "block_text": "Защитные действия пока не применялись.",
+            "patch_text": "Исправления пока не выполнялись.",
+            "verify_text": "Проверка ещё не запускалась.",
+            "detail": "Blue пока бездействует.",
             "started": False,
+        }
+        dashboard_state["system"] = {
+            "status": "RUNNING",
+            "step": "Запуск инициализирован",
+            "detail": "Оркестратор запустился и подготавливает окружение.",
+            "progress_value": 0.05,
+            "progress_label": "5% complete",
+            "checklist_lines": [],
+            "docker_ready": False,
+            "services_ready": False,
+            "red_done": False,
+            "blue_detect_done": False,
+            "blue_block_done": False,
+            "blue_patch_done": False,
+            "blue_verify_done": False,
+            "tests_done": False,
+            "report_done": False,
+            "run_done": False,
         }
         dashboard_state["summary"] = {
             "started": True,
@@ -1126,128 +1265,230 @@ def main(page: ft.Page):
             "artifact_loaded_for": None,
             "ai_provider_used": "",
             "ai_model": "",
+            "docker_ready": False,
+            "block_stage_done": False,
         }
-        for key, control in (("console", console_view), ("actions", actions_view), ("red", red_view), ("blue", blue_view)):
+        for key, control in (("console", console_view), ("actions", actions_view), ("red", red_view), ("blue", blue_view), ("system", system_view)):
             clear_buffer(key, control)
         result_info.value = ""
-        summary_meta_text.value = "Run metadata will appear here."
+        summary_meta_text.value = "Метаданные запуска появятся здесь."
         summary_view.value = ""
         set_status("RUNNING", "#4A3B16", text_color="#FFD54F")
         set_red_status("IDLE")
         set_blue_status("IDLE")
-        red_step_text.value = "Current step: waiting for Red activity"
-        red_detail_text.value = "No attack activity yet."
-        blue_step_text.value = "Current step: waiting for Blue response"
-        blue_detail_text.value = "Blue is idle."
-        set_runtime_snapshot("Starting run", "00:00")
+        set_progress_status("RUNNING")
+        red_step_text.value = "Текущий шаг: ожидание активности Red"
+        red_detail_text.value = "Пока нет атакующей активности."
+        blue_step_text.value = "Текущий шаг: ожидание реакции Blue"
+        blue_detail_text.value = "Blue пока бездействует."
+        progress_value_text.value = "5% выполнено"
+        progress_step_text.value = "Текущий этап: запуск инициализирован"
+        progress_detail_text.value = "Оркестратор запустился и подготавливает окружение."
+        progress_checklist_text.value = ""
+        progress_bar.value = 0.05
+        set_runtime_snapshot("Запуск стенда", "00:00")
         refresh_summary()
 
     def refresh_red_panel():
         red_state = dashboard_state["red"]
-        red_step_text.value = f"Current step: {red_state['step']}"
-        scenarios = ", ".join(red_state["scenarios"]) if red_state["scenarios"] else "No scenarios observed yet."
+        red_step_text.value = f"Текущий шаг: {red_state['step']}"
+        scenarios = ", ".join(red_state["scenarios"]) if red_state["scenarios"] else "Сценарии пока не зафиксированы."
         if red_state["outcomes"]:
             outcomes = "; ".join(f"{name}: {value.replace('_', ' ').lower()}" for name, value in red_state["outcomes"].items())
-            detail = f"{red_state['detail']}\nScenarios: {scenarios}\nOutcomes: {outcomes}"
+            detail = f"{red_state['detail']}\nСценарии: {scenarios}\nРезультаты: {outcomes}"
         else:
-            detail = f"{red_state['detail']}\nScenarios: {scenarios}"
+            detail = f"{red_state['detail']}\nСценарии: {scenarios}"
         red_detail_text.value = detail
         set_red_status(red_state["status"])
 
     def refresh_blue_panel():
         blue_state = dashboard_state["blue"]
-        blue_step_text.value = f"Current step: {blue_state['step']}"
+        blue_step_text.value = f"Текущий шаг: {blue_state['step']}"
         log_sources = blue_state["log_sources"]
-        sources_text = f"{len(log_sources)} source(s) connected" if log_sources else "No log sources connected yet."
+        sources_text = f"Подключено источников: {len(log_sources)}" if log_sources else "Источники логов пока не подключены."
         blue_detail_text.value = (
             f"{blue_state['detail']}\n"
-            f"Log sources: {sources_text}\n"
-            f"Block: {blue_state['block_text']}\n"
-            f"Patch: {blue_state['patch_text']}\n"
-            f"Verify: {blue_state['verify_text']}"
+            f"Источники логов: {sources_text}\n"
+            f"Блокировка: {blue_state['block_text']}\n"
+            f"Исправление: {blue_state['patch_text']}\n"
+            f"Проверка: {blue_state['verify_text']}"
         )
         set_blue_status(blue_state["status"])
+
+    def refresh_progress_panel():
+        summary = dashboard_state["summary"]
+        system_state = dashboard_state["system"]
+
+        checkpoints = [
+            ("Запуск инициализирован", summary["started"]),
+            ("Docker готов", summary["docker_ready"]),
+            ("Сервисы здоровы", summary["compose_ready"] and bool(summary["health_ok"])),
+            ("Сценарии Red выполнены", bool(summary["red_outcomes"])),
+            ("Обнаружение Blue завершено", system_state["blue_detect_done"]),
+            ("Этап блокировки Blue завершён", summary["block_stage_done"]),
+            ("Этап исправления Blue завершён", system_state["blue_patch_done"]),
+            ("Проверка Blue завершена", system_state["blue_verify_done"]),
+            ("Регрессионные тесты завершены", system_state["tests_done"]),
+            ("Отчёт сформирован", system_state["report_done"]),
+            ("Запуск завершён", system_state["run_done"]),
+        ]
+
+        completed = sum(1 for _, done in checkpoints if done)
+        total = len(checkpoints)
+        progress_value = completed / total if total else 0.0
+        system_state["progress_value"] = progress_value
+        system_state["progress_label"] = f"{int(progress_value * 100)}% выполнено"
+        system_state["checklist_lines"] = [
+            f"[{'x' if done else ' '}] {label}"
+            for label, done in checkpoints
+        ]
+
+        final_status = str(summary.get("final_status") or "").upper()
+        if final_status == "PASS":
+            system_state["status"] = "PASS"
+        elif final_status == "FAIL":
+            system_state["status"] = "FAIL"
+        elif summary["started"]:
+            system_state["status"] = "RUNNING"
+        else:
+            system_state["status"] = "READY"
+
+        progress_value_text.value = system_state["progress_label"]
+        progress_bar.value = progress_value
+        progress_step_text.value = f"Текущий этап: {system_state['step']}"
+        progress_detail_text.value = system_state["detail"]
+        progress_checklist_text.value = "\n".join(system_state["checklist_lines"])
+        set_progress_status(system_state["status"])
+
+    def update_system_panel(event: dict[str, Any]):
+        summary = dashboard_state["summary"]
+        system_state = dashboard_state["system"]
+        line = render_system_event(event)
+        if classify_event(event) == "system":
+            append_system_event(line)
+
+        system_state["detail"] = line
+        phase = event["phase"]
+        state_name = event["state"]
+
+        if phase == "RUN_START":
+            system_state["step"] = "Запуск инициализирован"
+        elif phase == "DOCKER_PRECHECK" and state_name == "end" and event["outcome"] == "ok":
+            summary["docker_ready"] = True
+            system_state["docker_ready"] = True
+            system_state["step"] = "Проверка Docker завершена"
+        elif phase == "COMPOSE_UP" and state_name == "end" and event["outcome"] == "ok":
+            system_state["step"] = "Сервисы запущены"
+        elif phase == "HEALTH_CHECK" and state_name == "end" and event["raw"].get("ok"):
+            system_state["services_ready"] = summary["compose_ready"] and bool(summary["health_ok"])
+            system_state["step"] = f"Health-check пройден для {event.get('site') or 'сервиса'}"
+        elif phase == "RED" and state_name == "end":
+            system_state["red_done"] = bool(summary["red_outcomes"])
+            system_state["step"] = "Выполнение Red завершено"
+        elif phase == "BLUE_DETECT" and state_name == "end":
+            system_state["blue_detect_done"] = True
+            system_state["step"] = "Обнаружение Blue завершено"
+        elif phase == "BLUE_BLOCK" and state_name == "end":
+            system_state["blue_block_done"] = True
+            system_state["step"] = "Реакция Blue оценена"
+        elif phase == "BLUE_PATCH" and state_name == "end":
+            system_state["blue_patch_done"] = True
+            system_state["step"] = "Этап исправления Blue завершён"
+        elif phase == "BLUE_VERIFY" and state_name == "end":
+            system_state["blue_verify_done"] = True
+            system_state["step"] = "Проверка Blue завершена"
+        elif phase == "TESTS" and state_name == "end":
+            system_state["tests_done"] = True
+            system_state["step"] = "Регрессионные тесты завершены"
+        elif phase == "REPORT":
+            system_state["report_done"] = True
+            system_state["step"] = "Отчёт сформирован"
+        elif phase == "RUN_END":
+            system_state["run_done"] = True
+            system_state["step"] = "Запуск завершён"
+
+        refresh_progress_panel()
 
     def refresh_summary():
         summary = dashboard_state["summary"]
         lines: list[str] = []
         if not summary["started"]:
-            lines.append("Dashboard ready. Launch a run to see incident response progress.")
+            lines.append("Панель готова. Запустите сценарий, чтобы увидеть ход инцидента.")
         else:
             scenario_intro = (
-                f"Scenario launched with Red provider '{summary['red_provider'] or 'pentagi'}' "
-                f"and Blue provider '{summary['blue_provider'] or 'ollama'}'"
+                f"Сценарий запущен с провайдером Red '{summary['red_provider'] or 'pentagi'}' "
+                f"и провайдером Blue '{summary['blue_provider'] or 'ollama'}'"
             )
             if summary["blue_profile"]:
-                scenario_intro += f" using the '{summary['blue_profile']}' AI speed profile"
+                scenario_intro += f" с AI-профилем скорости '{summary['blue_profile']}'"
             lines.append(f"{scenario_intro}.")
-            lines.append("Run started successfully." if not summary["compose_error"] else "Run encountered an infrastructure problem during startup.")
+            lines.append("Запуск начался успешно." if not summary["compose_error"] else "Во время старта возникла инфраструктурная проблема.")
 
             if summary["compose_ready"]:
-                healthy_services = ", ".join(summary["health_ok"]) if summary["health_ok"] else "all configured services"
-                lines.append(f"Core services passed health checks: {healthy_services}.")
+                healthy_services = ", ".join(summary["health_ok"]) if summary["health_ok"] else "все настроенные сервисы"
+                lines.append(f"Ключевые сервисы успешно прошли health-check: {healthy_services}.")
 
             if summary["red_scenarios"]:
-                lines.append(f"Red initiated the following scenario(s): {', '.join(summary['red_scenarios'])}.")
+                lines.append(f"Red инициировал следующие сценарии: {', '.join(summary['red_scenarios'])}.")
 
             if summary["red_outcomes"]:
                 outcome_parts = [f"{name} -> {value.replace('_', ' ').lower()}" for name, value in summary["red_outcomes"].items()]
-                lines.append(f"Red outcomes: {'; '.join(outcome_parts)}.")
+                lines.append(f"Результаты Red: {'; '.join(outcome_parts)}.")
 
             if summary["log_sources"]:
-                lines.append(f"Blue monitored {len(summary['log_sources'])} log source(s) across the services.")
+                lines.append(f"Blue отслеживал {len(summary['log_sources'])} источник(ов) логов по сервисам.")
 
             if summary["blue_detected"]:
                 if isinstance(summary["findings_count"], int):
-                    lines.append(f"Blue detected suspicious behavior and recorded {summary['findings_count']} finding(s).")
+                    lines.append(f"Blue обнаружил подозрительную активность и зафиксировал {summary['findings_count']} находки(ок).")
                 else:
-                    lines.append("Blue detected suspicious behavior from service logs.")
+                    lines.append("Blue обнаружил подозрительную активность по сервисным логам.")
 
             block_count = summary["block_count"]
             if isinstance(block_count, int):
                 if block_count > 0:
-                    lines.append(f"Blue applied {block_count} scoped defensive block(s).")
+                    lines.append(f"Blue применил {block_count} адресных защитных блокировок(ки).")
                 else:
-                    lines.append("Blue completed response review without adding a new block.")
+                    lines.append("Blue завершил анализ реакции без добавления новой блокировки.")
 
             patch_outcome = str(summary["patch_outcome"] or "").strip().lower()
             if patch_outcome == "noop":
-                lines.append("Blue evaluated remediation and concluded that no patch was required for this run.")
+                lines.append("Blue оценил исправление и решил, что для этого запуска патч не требуется.")
             elif patch_outcome in {"pass", "ok", "applied"}:
-                lines.append("Blue generated or applied remediation successfully.")
+                lines.append("Blue успешно сгенерировал или применил исправление.")
             elif patch_outcome:
-                lines.append(f"Blue remediation stage finished with outcome: {patch_outcome}.")
+                lines.append(f"Этап исправления Blue завершился с результатом: {patch_outcome}.")
 
             verify_outcome = str(summary["verify_outcome"] or "").strip().lower()
             if verify_outcome in {"pass", "ok", "success"}:
-                lines.append("Verification passed: the vulnerable behavior is no longer reproducible.")
+                lines.append("Проверка пройдена: уязвимое поведение больше не воспроизводится.")
             elif verify_outcome == "not_required":
-                lines.append("Verification was not required because no patch was applied.")
+                lines.append("Проверка не потребовалась, потому что исправление не применялось.")
             elif verify_outcome:
-                lines.append(f"Verification finished with outcome: {verify_outcome}.")
+                lines.append(f"Проверка завершилась с результатом: {verify_outcome}.")
 
             tests_outcome = str(summary["tests_outcome"] or "").strip().lower()
             if tests_outcome == "pass":
-                lines.append("Regression tests passed.")
+                lines.append("Регрессионные тесты прошли успешно.")
             elif tests_outcome == "fail":
-                lines.append("Regression tests failed.")
+                lines.append("Регрессионные тесты завершились ошибкой.")
 
             if summary["ai_provider_used"]:
-                ai_line = f"Blue AI backend: {summary['ai_provider_used']}"
+                ai_line = f"AI-бэкенд Blue: {summary['ai_provider_used']}"
                 if summary["ai_model"]:
                     ai_line += f" ({summary['ai_model']})"
                 lines.append(f"{ai_line}.")
 
             final_status = str(summary["final_status"] or "").strip()
             if final_status:
-                lines.append(f"Final status: {final_status}.")
+                lines.append(f"Итоговый статус: {final_status}.")
 
             if summary["report_path"]:
-                lines.append(f"Report available at: {summary['report_path']}")
+                lines.append(f"Отчёт доступен по пути: {summary['report_path']}")
 
             diagnostics_path = summary["diagnostics_path"]
             if diagnostics_path and final_status == "FAIL":
-                lines.append(f"Diagnostics available at: {diagnostics_path}")
+                lines.append(f"Диагностика доступна по пути: {diagnostics_path}")
 
         summary_view.value = "\n".join(f"- {line}" for line in lines)
 
@@ -1255,10 +1496,10 @@ def main(page: ft.Page):
         if state.get("run_id"):
             meta_parts.append(f"run_id={state['run_id']}")
         if summary["report_path"]:
-            meta_parts.append(f"report={abbreviate_path(summary['report_path'])}")
+            meta_parts.append(f"отчёт={abbreviate_path(summary['report_path'])}")
         if summary["diagnostics_path"] and str(summary.get("final_status") or "").upper() == "FAIL":
-            meta_parts.append(f"diagnostics={abbreviate_path(summary['diagnostics_path'])}")
-        summary_meta_text.value = " | ".join(meta_parts) if meta_parts else "Run metadata will appear here."
+            meta_parts.append(f"диагностика={abbreviate_path(summary['diagnostics_path'])}")
+        summary_meta_text.value = " | ".join(meta_parts) if meta_parts else "Метаданные запуска появятся здесь."
 
     def load_dashboard_artifacts(run_id: str | None, report_path: str | None):
         if not run_id:
@@ -1292,16 +1533,16 @@ def main(page: ft.Page):
         block = blue_step.get("block") or {}
         if isinstance(block.get("blocked_count"), int):
             summary["block_count"] = block.get("blocked_count")
-            dashboard_state["blue"]["block_text"] = f"{block.get('blocked_count')} scoped block(s) applied."
+            dashboard_state["blue"]["block_text"] = f"Применено адресных блокировок: {block.get('blocked_count')}"
 
         blue_summary_payload = blue_step.get("summary") or {}
         patched_count = blue_summary_payload.get("patched_count")
         if isinstance(patched_count, int):
             summary["patch_outcome"] = "applied" if patched_count > 0 else summary["patch_outcome"] or "noop"
             dashboard_state["blue"]["patch_text"] = (
-                f"Patched findings: {patched_count}."
+                f"Исправлено находок: {patched_count}."
                 if patched_count > 0
-                else "No patch was applied during this run."
+                else "В этом запуске патч не применялся."
             )
 
         blue_report = load_json_if_exists(paths.get("blue_report"))
@@ -1324,11 +1565,11 @@ def main(page: ft.Page):
             block_payload = blue_report.get("block") or {}
             if isinstance(block_payload.get("blocked_count"), int):
                 summary["block_count"] = block_payload.get("blocked_count")
-                dashboard_state["blue"]["block_text"] = f"{block_payload.get('blocked_count')} scoped block(s) applied."
+                dashboard_state["blue"]["block_text"] = f"Применено адресных блокировок: {block_payload.get('blocked_count')}"
 
             dashboard_state["blue"]["log_sources"] = list(summary["log_sources"] or [])
             if summary["findings_count"] is not None:
-                dashboard_state["blue"]["detail"] = f"Blue completed analysis with {summary['findings_count']} finding(s)."
+                dashboard_state["blue"]["detail"] = f"Blue завершил анализ с количеством находок: {summary['findings_count']}."
 
         heal_report = load_json_if_exists(paths.get("heal_report"))
         if heal_report:
@@ -1336,20 +1577,21 @@ def main(page: ft.Page):
             patched_files_count = heal_report.get("patched_files_count")
             if isinstance(patched_files_count, int) and patched_files_count > 0:
                 summary["patch_outcome"] = "applied"
-                dashboard_state["blue"]["patch_text"] = f"Patched files: {patched_files_count}."
+                dashboard_state["blue"]["patch_text"] = f"Исправлено файлов: {patched_files_count}."
             elif isinstance(proposal_count, int) and proposal_count == 0 and not summary.get("patch_outcome"):
                 summary["patch_outcome"] = "noop"
-                dashboard_state["blue"]["patch_text"] = "No patch proposal was generated."
+                dashboard_state["blue"]["patch_text"] = "Предложение патча не было сгенерировано."
 
         verify_outcome = str(summary.get("verify_outcome") or "").strip().lower()
         if verify_outcome == "not_required":
-            dashboard_state["blue"]["verify_text"] = "Verification not required."
+            dashboard_state["blue"]["verify_text"] = "Проверка не требуется."
         elif verify_outcome in {"pass", "ok", "success"}:
-            dashboard_state["blue"]["verify_text"] = "Verification passed."
+            dashboard_state["blue"]["verify_text"] = "Проверка пройдена."
         elif verify_outcome:
-            dashboard_state["blue"]["verify_text"] = f"Verification result: {verify_outcome}."
+            dashboard_state["blue"]["verify_text"] = f"Результат проверки: {verify_outcome}."
 
         refresh_blue_panel()
+        refresh_progress_panel()
         refresh_summary()
 
     def update_red_panel(event: dict[str, Any]):
@@ -1376,7 +1618,7 @@ def main(page: ft.Page):
             if scenario:
                 red_state["outcomes"][scenario] = outcome or "completed"
             red_state["status"] = "DONE" if red_state["active_count"] == 0 else "RUNNING"
-            red_state["step"] = line if red_state["active_count"] else "Attack sequence completed"
+            red_state["step"] = line if red_state["active_count"] else "Последовательность атак завершена"
 
         refresh_red_panel()
 
@@ -1399,10 +1641,10 @@ def main(page: ft.Page):
             "BLUE_VERIFY": "VERIFYING",
         }
         phase_label_map = {
-            "BLUE_DETECT": "Detection in progress",
-            "BLUE_BLOCK": "Defensive block evaluation",
-            "BLUE_PATCH": "Remediation analysis",
-            "BLUE_VERIFY": "Verification in progress",
+            "BLUE_DETECT": "Идёт обнаружение",
+            "BLUE_BLOCK": "Оценка защитной блокировки",
+            "BLUE_PATCH": "Анализ исправления",
+            "BLUE_VERIFY": "Идёт проверка",
         }
 
         if event["state"] == "start" and phase in phase_status_map:
@@ -1414,17 +1656,17 @@ def main(page: ft.Page):
             sources = event["raw"].get("log_sources") or []
             blue_state["log_sources"] = list(sources)
             if sources:
-                blue_state["detail"] = f"Blue connected {len(sources)} log source(s)."
+                blue_state["detail"] = f"Blue подключил источников логов: {len(sources)}."
         elif phase == "BLUE_DETECT" and event["state"] == "end":
-            blue_state["detail"] = "Detection completed."
+            blue_state["detail"] = "Обнаружение завершено."
         elif phase == "BLUE_BLOCK" and event["state"] == "end":
-            blue_state["block_text"] = "Defensive action evaluated."
+            blue_state["block_text"] = "Защитное действие оценено."
         elif phase == "BLUE_PATCH" and event["state"] == "end":
             outcome = str(event.get("outcome") or "").strip().lower()
-            blue_state["patch_text"] = "No patch was required." if outcome == "noop" else f"Patch stage outcome: {outcome or 'unknown'}."
+            blue_state["patch_text"] = "Патч не потребовался." if outcome == "noop" else f"Результат этапа исправления: {outcome or 'неизвестно'}."
         elif phase == "BLUE_VERIFY" and event["state"] == "end":
             outcome = str(event.get("outcome") or "").strip().lower()
-            blue_state["verify_text"] = "Verification not required." if outcome == "not_required" else f"Verify stage outcome: {outcome or 'unknown'}."
+            blue_state["verify_text"] = "Проверка не требуется." if outcome == "not_required" else f"Результат этапа проверки: {outcome or 'неизвестно'}."
 
         if blue_state["active_phases"]:
             for candidate in phase_priority:
@@ -1438,7 +1680,7 @@ def main(page: ft.Page):
             )
         else:
             blue_state["status"] = "DONE" if blue_state["started"] else "IDLE"
-            blue_state["step"] = line if blue_state["started"] else "Waiting for Blue response"
+            blue_state["step"] = line if blue_state["started"] else "Ожидание реакции Blue"
 
         refresh_blue_panel()
 
@@ -1452,9 +1694,11 @@ def main(page: ft.Page):
             if event["outcome"] == "ok":
                 summary["compose_ready"] = True
             else:
-                summary["compose_error"] = event.get("error") or event.get("msg") or "compose startup failed"
+                summary["compose_error"] = event.get("error") or event.get("msg") or "ошибка запуска compose"
         elif phase == "COMPOSE_DEBUG":
             summary["diagnostics_path"] = str(event.get("path") or "")
+        elif phase == "DOCKER_PRECHECK" and event["state"] == "end" and event["outcome"] == "ok":
+            summary["docker_ready"] = True
         elif phase == "HEALTH_CHECK" and event["state"] == "end" and event["raw"].get("ok"):
             site = str(event.get("site") or "").strip()
             if site and site not in summary["health_ok"]:
@@ -1471,6 +1715,8 @@ def main(page: ft.Page):
             summary["log_sources"] = list(event["raw"].get("log_sources") or [])
         elif phase == "BLUE_DETECT" and event["state"] == "end":
             summary["blue_detected"] = event["outcome"] == "ok"
+        elif phase == "BLUE_BLOCK" and event["state"] == "end":
+            summary["block_stage_done"] = True
         elif phase == "BLUE_PATCH" and event["state"] == "end":
             summary["patch_outcome"] = str(event.get("outcome") or "")
         elif phase == "BLUE_VERIFY" and event["state"] == "end":
@@ -1513,15 +1759,15 @@ def main(page: ft.Page):
     def toggle_debug(_e=None):
         debug_body.visible = not debug_body.visible
         if hasattr(debug_toggle_button, "text"):
-            debug_toggle_button.text = "Hide debug logs" if debug_body.visible else "Show debug logs"
+            debug_toggle_button.text = "Скрыть отладочные логи" if debug_body.visible else "Показать отладочные логи"
         if hasattr(debug_toggle_button, "content") and isinstance(debug_toggle_button.content, str):
-            debug_toggle_button.content = "Hide debug logs" if debug_body.visible else "Show debug logs"
+            debug_toggle_button.content = "Скрыть отладочные логи" if debug_body.visible else "Показать отладочные логи"
         page.update()
 
-    copy_summary_button = make_button("Copy summary", I("CONTENT_COPY"), on_copy_summary)
-    copy_actions_button = make_button("Copy actions", I("CONTENT_COPY"), on_copy_actions)
-    copy_console_button = make_button("Copy console", I("CONTENT_COPY"), on_copy_console)
-    debug_toggle_button = make_button("Show debug logs", I("BUG_REPORT"), lambda e: toggle_debug(e))
+    copy_summary_button = make_button("Копировать сводку", I("CONTENT_COPY"), on_copy_summary)
+    copy_actions_button = make_button("Копировать события", I("CONTENT_COPY"), on_copy_actions)
+    copy_console_button = make_button("Копировать консоль", I("CONTENT_COPY"), on_copy_console)
+    debug_toggle_button = make_button("Показать отладочные логи", I("BUG_REPORT"), lambda e: toggle_debug(e))
 
     async def ui_poller():
         while True:
@@ -1549,6 +1795,7 @@ def main(page: ft.Page):
                 elif category == "blue":
                     update_blue_panel(normalized)
                 update_summary_context(normalized)
+                update_system_panel(normalized)
                 changed = True
 
             while True:
@@ -1578,24 +1825,25 @@ def main(page: ft.Page):
 
                 if returncode == 0:
                     set_status("PASS", "#183622", text_color="#81C784")
-                    state["last_step_label"] = "Completed successfully"
+                    state["last_step_label"] = "Успешно завершено"
                     dashboard_state["red"]["status"] = "DONE" if dashboard_state["red"]["started"] else "IDLE"
                     dashboard_state["blue"]["status"] = "DONE" if dashboard_state["blue"]["started"] else "IDLE"
                 else:
                     set_status("FAIL", "#4D1F24", text_color="#EF9A9A")
-                    state["last_step_label"] = "Finished with errors"
+                    state["last_step_label"] = "Завершено с ошибками"
                     dashboard_state["red"]["status"] = "FAILED" if dashboard_state["red"]["started"] else "IDLE"
                     dashboard_state["blue"]["status"] = "FAILED" if dashboard_state["blue"]["started"] else "IDLE"
 
                 load_dashboard_artifacts(run_id, report_path)
                 refresh_red_panel()
                 refresh_blue_panel()
+                refresh_progress_panel()
                 refresh_summary()
 
                 if report_path:
-                    result_info.value = f"run_id={run_id} | report={report_path}"
+                    result_info.value = f"run_id={run_id} | отчёт={report_path}"
                 else:
-                    result_info.value = f"run_id={run_id} | diagnostics={run_dir}"
+                    result_info.value = f"run_id={run_id} | диагностика={run_dir}"
 
                 open_report_button.disabled = not (report_path and Path(str(report_path)).exists())
                 open_folder_button.disabled = not (run_dir and run_dir.exists())
@@ -1617,10 +1865,12 @@ def main(page: ft.Page):
                 set_status("FAIL", "#4D1F24", text_color="#EF9A9A")
                 running["flag"] = False
                 state["active_phases"] = {}
-                state["last_step_label"] = "Failed to start"
+                state["last_step_label"] = "Ошибка запуска"
                 run_button.disabled = False
                 dashboard_state["summary"]["final_status"] = "FAIL"
                 dashboard_state["summary"]["diagnostics_path"] = state.get("run_dir") or ""
+                dashboard_state["system"]["status"] = "FAIL"
+                refresh_progress_panel()
                 refresh_summary()
                 page.update()
 
@@ -1628,7 +1878,7 @@ def main(page: ft.Page):
 
     async def do_run_all(_e=None):
         if running["flag"]:
-            append_console("RUN ALL ignored: pipeline is already running.")
+            append_console("Команда «Запустить всё» проигнорирована: пайплайн уже выполняется.")
             page.update()
             return
 
@@ -1646,15 +1896,15 @@ def main(page: ft.Page):
             try:
                 parsed_port = int(port_raw)
             except ValueError as exc:
-                raise RuntimeError("Legacy port must be an integer.") from exc
+                raise RuntimeError("Базовый порт legacy должен быть целым числом.") from exc
             if parsed_port <= 0:
-                raise RuntimeError("Legacy port must be > 0.")
+                raise RuntimeError("Базовый порт legacy должен быть больше 0.")
             legacy_port = parsed_port
 
         try:
             health_timeout = int(health_timeout_input.value.strip())
         except ValueError as exc:
-            raise RuntimeError("Health timeout must be an integer.") from exc
+            raise RuntimeError("Таймаут health-check должен быть целым числом.") from exc
 
         pytest_args = pytest_args_input.value.strip()
         red_provider = "pentagi"
@@ -1730,9 +1980,9 @@ def main(page: ft.Page):
                     ),
                     ft.Column(
                         [
-                            ft.Text("Red vs Blue Control Center", size=24, weight=ft.FontWeight.BOLD, color="#E6EAF0"),
+                            ft.Text("Центр управления Red vs Blue", size=24, weight=ft.FontWeight.BOLD, color="#E6EAF0"),
                             ft.Text(
-                                "Diploma dashboard for attack activity, defensive response, and final incident outcome.",
+                                "Дипломная панель демонстрации атакующей активности, защитной реакции и итогов инцидента.",
                                 size=12,
                                 color="#9FB3C8",
                             ),
@@ -1761,7 +2011,7 @@ def main(page: ft.Page):
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
     )
 
-    run_button = make_button("RUN ALL", I("ROCKET_LAUNCH"), lambda e: launch(do_run_all(e)))
+    run_button = make_button("Запустить всё", I("ROCKET_LAUNCH"), lambda e: launch(do_run_all(e)))
     action_buttons = ft.Row([run_button, open_report_button, open_folder_button], spacing=10, wrap=True)
     progress_row = ft.Row(
         [current_step_info, ft.Container(expand=True), elapsed_info],
@@ -1774,28 +2024,43 @@ def main(page: ft.Page):
         config_rows=[controls_row_1, controls_row_2, pytest_args_input],
         buttons_row=action_buttons,
         result_info=result_info,
-        progress_row=progress_row,
+        progress_row=None,
     )
 
     red_panel = build_activity_panel(
-        title="RED Activity",
-        subtitle="Attack execution timeline and scenario feed.",
+        title="Активность RED",
+        subtitle="Хронология действий атакующей стороны и сценариев.",
         icon_name="WARNING_AMBER",
         accent_color="#FF8A65",
         status_badge=red_badge,
         step_text=red_step_text,
         detail_text=red_detail_text,
         feed_view=red_view,
+        width=None,
+        expand=True,
     )
     blue_panel = build_activity_panel(
-        title="BLUE Response",
-        subtitle="Detection, defense, remediation, and verification.",
+        title="Реакция BLUE",
+        subtitle="Обнаружение, защита, исправление и проверка.",
         icon_name="VERIFIED_USER",
         accent_color="#64B5F6",
         status_badge=blue_badge,
         step_text=blue_step_text,
         detail_text=blue_detail_text,
         feed_view=blue_view,
+        width=None,
+        expand=True,
+    )
+    progress_panel = build_progress_panel(
+        status_badge=progress_badge,
+        progress_value_text=progress_value_text,
+        progress_bar=progress_bar,
+        step_text=progress_step_text,
+        detail_text=progress_detail_text,
+        checklist_text=progress_checklist_text,
+        feed_view=system_view,
+        width=None,
+        expand=True,
     )
     summary_panel = build_summary_panel(
         summary_view=summary_view,
@@ -1811,24 +2076,37 @@ def main(page: ft.Page):
         debug_body=debug_body,
     )
 
+    panel_triptych = ft.ResponsiveRow(
+        [
+            ft.Container(content=red_panel, col={"xs": 12, "md": 12, "xl": 4}),
+            ft.Container(content=progress_panel, col={"xs": 12, "md": 12, "xl": 4}),
+            ft.Container(content=blue_panel, col={"xs": 12, "md": 12, "xl": 4}),
+        ],
+        spacing=14,
+        run_spacing=14,
+    )
+
     page.add(
         ft.Column(
             [
                 top_controls,
-                ft.Row([red_panel, blue_panel], wrap=True, spacing=14),
+                panel_triptych,
                 summary_panel,
                 debug_section,
             ],
             expand=True,
             spacing=14,
+            scroll=ft.ScrollMode.AUTO,
         )
     )
 
-    append_console("Ready. RUN ALL still delegates execution to run_all.py in streaming mode.")
-    append_console("Summary and RED/BLUE panels update live from events.jsonl.")
-    append_console("Local AI default is Ollama; choose fast-demo for a quicker qwen2:7b profile.")
+    append_console("Готово. Кнопка «Запустить всё» по-прежнему делегирует выполнение в run_all.py в потоковом режиме.")
+    append_console("Сводка и панели RED/BLUE обновляются в реальном времени из events.jsonl.")
+    append_console("Локальный AI по умолчанию — Ollama; для более быстрого демо можно выбрать профиль fast-demo с qwen2:7b.")
+    append_system_event("Панель готова. Здесь будут отображаться инициализация запуска, сервисы, тесты и этапы отчёта.")
     refresh_red_panel()
     refresh_blue_panel()
+    refresh_progress_panel()
     refresh_summary()
     asyncio.create_task(ui_poller())
 
@@ -1870,3 +2148,5 @@ def run_control_center():
 
 
 run_control_center()
+
+
