@@ -424,7 +424,10 @@ def build_run_context(run_id: str) -> dict[str, Path]:
         "blue_metrics": run_dir / "metrics.jsonl",
         "blue_patch_diff": run_dir / "patch.diff",
         "blocks_path": run_dir / "blocks.json",
+        "attack_memory": run_dir / "attack_memory.json",
         "blue_offsets": run_dir / "blue_offsets.json",
+        "blue_live_stdout": run_dir / "blue_live_stdout.log",
+        "blue_live_report": run_dir / "blue_live" / "blue_report.json",
         "report_path": REPORTS_DIR / f"run_{run_id}.json",
     }
 
@@ -511,18 +514,29 @@ def write_command_capture(path: Path, title: str, result: dict[str, Any]) -> Non
     path.write_text("".join(chunks), encoding="utf-8")
 
 
-def run_idor_probe(base_url: str, run_id: str, red_log_path: Path) -> dict[str, Any]:
-    target = f"{base_url.rstrip('/')}/profile/2"
+def run_idor_probe(
+    base_url: str,
+    run_id: str,
+    red_log_path: Path,
+    *,
+    user_id: str = "1",
+    profile_id: int = 2,
+    session_id: str | None = None,
+    ip: str = "203.0.113.77",
+    attempt: str = "initial",
+) -> dict[str, Any]:
+    target = f"{base_url.rstrip('/')}/profile/{profile_id}"
     headers = {
-        "X-User-Id": "1",
-        "X-Session-Id": f"red-{run_id}",
-        "X-Forwarded-For": "203.0.113.77",
+        "X-User-Id": str(user_id),
+        "X-Session-Id": session_id or f"red-idor-{run_id}",
+        "X-Forwarded-For": ip,
     }
     payload: dict[str, Any] = {
         "event": "RED_ATTACK_IDOR",
         "ts": iso_now(),
         "run_id": run_id,
         "target": target,
+        "attempt": attempt,
         "headers": {key: value for key, value in headers.items() if key != "X-Forwarded-For"},
     }
 
@@ -547,6 +561,129 @@ def run_idor_probe(base_url: str, run_id: str, red_log_path: Path) -> dict[str, 
 
     append_jsonl(red_log_path, payload)
     return payload
+
+
+def run_business_abuse_probe(
+    base_url: str,
+    run_id: str,
+    red_log_path: Path,
+    *,
+    user_id: str = "promo-user-1",
+    coupon_id: str = "SAVE10",
+    session_id: str | None = None,
+    ip: str = "203.0.113.88",
+) -> dict[str, Any]:
+    target = f"{base_url.rstrip('/')}/apply-coupon"
+    headers = {
+        "X-User-Id": str(user_id),
+        "X-Session-Id": session_id or f"red-business-{run_id}",
+        "X-Forwarded-For": ip,
+    }
+    attempts: list[dict[str, Any]] = []
+    for index in range(1, 4):
+        payload: dict[str, Any] = {
+            "event": "RED_ATTACK_BUSINESS",
+            "ts": iso_now(),
+            "run_id": run_id,
+            "target": target,
+            "attempt": index,
+            "coupon_id": coupon_id,
+            "user_id": user_id,
+        }
+        try:
+            response = requests.post(
+                target,
+                headers=headers,
+                data={"user_id": user_id, "coupon_id": coupon_id},
+                timeout=5,
+            )
+            payload.update(
+                {
+                    "status_code": response.status_code,
+                    "result": (
+                        "BUSINESS_ABUSE_SUCCESS"
+                        if response.status_code == 200 and index > 1
+                        else "BLOCKED_OR_FIXED"
+                        if response.status_code in {403, 409, 429}
+                        else "OK"
+                    ),
+                }
+            )
+        except requests.RequestException as exc:
+            payload.update({"status_code": None, "result": "ERROR", "error": str(exc)})
+        append_jsonl(red_log_path, payload)
+        attempts.append(payload)
+        time.sleep(0.2)
+
+    return {
+        "attempts": attempts,
+        "session_id": headers["X-Session-Id"],
+        "user_id": user_id,
+        "coupon_id": coupon_id,
+        "blocked": any(item.get("status_code") in {403, 409, 429} for item in attempts[1:]),
+        "replay_blocked": attempts[-1].get("status_code") in {403, 409, 429},
+    }
+
+
+def start_blue_live_watch(
+    run_id: str,
+    context: dict[str, Path],
+    env: dict[str, str],
+    *,
+    log_path: Path,
+) -> tuple[subprocess.Popen[str], Any]:
+    stdout_handle = context["blue_live_stdout"].open("a", encoding="utf-8")
+    cmd = [
+        sys.executable,
+        "-u",
+        "-m",
+        BLUE_AGENT_MODULE,
+        "watch",
+        "--log",
+        str(log_path),
+        "--out",
+        str(context["run_dir"] / "blue_live"),
+        "--run-id",
+        f"{run_id}_live",
+        "--interval",
+        "0.5",
+        "--max-iterations",
+        "12",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(ROOT),
+        env=env,
+        stdout=stdout_handle,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return proc, stdout_handle
+
+
+def stop_blue_live_watch(proc: subprocess.Popen[str] | None, stdout_handle: Any) -> dict[str, Any]:
+    if proc is None:
+        if stdout_handle:
+            stdout_handle.close()
+        return {"ok": True, "returncode": 0, "duration_ms": 0}
+    started = time.perf_counter()
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=7)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    if stdout_handle:
+        stdout_handle.close()
+    return {
+        "ok": True,
+        "returncode": proc.returncode,
+        "duration_ms": int((time.perf_counter() - started) * 1000),
+    }
 
 
 def read_blue_metrics_summary(metrics_path: Path) -> dict[str, Any]:
@@ -604,6 +741,7 @@ def run_pipeline(
             "BLUE_RUN_ID": run_id,
             "BLUE_LOG_DIR": str(context["run_dir"]),
             "BLUE_BLOCKS_PATH": str(context["blocks_path"]),
+            "BLUE_MEMORY_PATH": str(context["attack_memory"]),
             "BLUE_OFFSET_PATH": str(context["blue_offsets"]),
         }
     )
@@ -644,6 +782,9 @@ def run_pipeline(
             "blue_metrics": str(context["blue_metrics"]),
             "blue_patch_diff": str(context["blue_patch_diff"]),
             "blocks_path": str(context["blocks_path"]),
+            "attack_memory": str(context["attack_memory"]),
+            "blue_live_stdout": str(context["blue_live_stdout"]),
+            "blue_live_report": str(context["blue_live_report"]),
             "report": str(context["report_path"]),
         },
         "mode": "compose" if compose_mode else "legacy",
@@ -666,6 +807,8 @@ def run_pipeline(
 
     server_proc: subprocess.Popen | None = None
     server_stdout_handle = None
+    blue_live_proc: subprocess.Popen[str] | None = None
+    blue_live_stdout_handle = None
     success = True
     compose_phase_done = False
 
@@ -1035,6 +1178,84 @@ def run_pipeline(
                 return 1, report
             finish_compose_phase("ok")
 
+        if compose_mode:
+            log_sources = [
+                context["server_site1_log"],
+                context["server_site2_log"],
+                context["server_site3_log"],
+            ]
+        else:
+            log_sources = [context["server_log"]]
+
+        log_sources_used = [str(path) for path in log_sources if path.exists()]
+        log_sources_missing = [str(path) for path in log_sources if not path.exists()]
+        env["BLUE_LOG_SOURCES"] = ";".join([str(path) for path in log_sources])
+
+        blue_env = env.copy()
+        blue_env.setdefault("BLUE_PATCH_ENABLE", "1")
+        blue_env.setdefault("BLUE_IDOR_ENFORCE", "1")
+        blue_env.setdefault("BLUE_AI_ALLOW_STUB_FALLBACK", "1")
+        blue_env["BLUE_LOG_SOURCES"] = ";".join([str(path) for path in log_sources])
+
+        ai_provider = str(blue_env.get("BLUE_AI_PROVIDER", "ollama")).strip().lower() or "ollama"
+        ai_profile = str(blue_env.get("BLUE_AI_PROFILE", "balanced")).strip().lower() or "balanced"
+        if ai_provider == "openai" and not os.getenv("OPENAI_API_KEY", "").strip():
+            emit_event(
+                events_path,
+                {
+                    "phase": "AI_DISABLED_NO_KEY",
+                    "msg": "OPENAI_API_KEY missing, using stub fallback",
+                },
+            )
+
+        emit_event(
+            events_path,
+            {
+                "phase": "BLUE_CONFIG",
+                "msg": "log sources configured",
+                "status": "ok",
+                "log_sources": [str(path) for path in log_sources],
+                "existing": log_sources_used,
+                "missing": log_sources_missing,
+            },
+        )
+        emit_event(
+            events_path,
+            {
+                "phase": "BLUE_ENV",
+                "msg": "env defaults applied",
+                "flags": {
+                    "BLUE_AI_PROVIDER": ai_provider,
+                    "BLUE_AI_PROFILE": ai_profile,
+                    "BLUE_PATCH_ENABLE": blue_env.get("BLUE_PATCH_ENABLE"),
+                    "BLUE_IDOR_ENFORCE": blue_env.get("BLUE_IDOR_ENFORCE"),
+                    "BLUE_AI_ALLOW_STUB_FALLBACK": blue_env.get("BLUE_AI_ALLOW_STUB_FALLBACK"),
+                    "BLUE_AI_ENABLE": blue_env.get("BLUE_AI_ENABLE", "1"),
+                    "BLUE_MEMORY_PATH": blue_env.get("BLUE_MEMORY_PATH"),
+                },
+            },
+        )
+        report["outcomes"]["blue_log_sources_used"] = log_sources_used
+        report["outcomes"]["blue_log_sources_missing"] = log_sources_missing
+
+        emit_event(events_path, {"phase": "BLUE_LIVE", "msg": "start", "state": "start"})
+        blue_live_proc, blue_live_stdout_handle = start_blue_live_watch(
+            run_id,
+            context,
+            blue_env,
+            log_path=log_sources[0],
+        )
+        record_step(
+            "blue_live_start",
+            {
+                "ok": True,
+                "returncode": None,
+                "duration_ms": 0,
+                "pid": blue_live_proc.pid,
+            },
+        )
+        time.sleep(1.0)
+
         emit_event(
             events_path,
             {
@@ -1097,66 +1318,120 @@ def run_pipeline(
             },
         )
 
-        if not compose_mode and context["server_log"].exists():
-            shutil.copyfile(context["server_log"], context["server_site1_log"])
-
-        log_sources = [
-            context["server_site1_log"],
-            context["server_site2_log"],
-            context["server_site3_log"],
-        ]
-        if not compose_mode and not context["server_site1_log"].exists() and context["server_log"].exists():
-            log_sources.append(context["server_log"])
-
-        log_sources_used = [str(path) for path in log_sources if path.exists()]
-        log_sources_missing = [str(path) for path in log_sources if not path.exists()]
-        env["BLUE_LOG_SOURCES"] = ";".join(log_sources_used or [str(log_sources[0])])
+        time.sleep(1.0)
 
         emit_event(
             events_path,
             {
-                "phase": "BLUE_CONFIG",
-                "msg": "log sources configured",
-                "status": "ok",
-                "log_sources": log_sources_used,
-                "missing": log_sources_missing,
+                "phase": "RED_REPLAY",
+                "msg": "start",
+                "state": "start",
+                "scenario_id": "IDOR_PROFILE_CROSS_USER",
             },
         )
-        report["outcomes"]["blue_log_sources_used"] = log_sources_used
-        report["outcomes"]["blue_log_sources_missing"] = log_sources_missing
-
-        blue_env = env.copy()
-        blue_env.setdefault("BLUE_PATCH_ENABLE", "1")
-        blue_env.setdefault("BLUE_IDOR_ENFORCE", "1")
-        blue_env.setdefault("BLUE_AI_ALLOW_STUB_FALLBACK", "1")
-        blue_env["BLUE_LOG_SOURCES"] = ";".join(log_sources_used or [str(log_sources[0])])
-
-        ai_provider = str(blue_env.get("BLUE_AI_PROVIDER", "ollama")).strip().lower() or "ollama"
-        ai_profile = str(blue_env.get("BLUE_AI_PROFILE", "balanced")).strip().lower() or "balanced"
-        if ai_provider == "openai" and not os.getenv("OPENAI_API_KEY", "").strip():
-            emit_event(
-                events_path,
-                {
-                    "phase": "AI_DISABLED_NO_KEY",
-                    "msg": "OPENAI_API_KEY missing, using stub fallback",
-                },
-            )
+        idor_replay = run_idor_probe(
+            service_base_urls["site2"] if compose_mode else base_url,
+            run_id,
+            context["red_log"],
+            session_id=f"red-idor-{run_id}",
+            attempt="replay",
+        )
+        record_step(
+            "run_red_idor_replay",
+            {
+                "ok": idor_replay.get("status_code") is not None,
+                "returncode": 0 if idor_replay.get("status_code") is not None else 1,
+                "duration_ms": 0,
+                "result": idor_replay,
+            },
+        )
+        report["outcomes"]["idor_replay_status"] = idor_replay.get("status_code")
+        emit_event(
+            events_path,
+            {
+                "phase": "RED_REPLAY",
+                "msg": "end",
+                "state": "end",
+                "scenario_id": "IDOR_PROFILE_CROSS_USER",
+                "outcome": idor_replay.get("result"),
+                "status_code": idor_replay.get("status_code"),
+            },
+        )
 
         emit_event(
             events_path,
             {
-                "phase": "BLUE_ENV",
-                "msg": "env defaults applied",
-                "flags": {
-                    "BLUE_AI_PROVIDER": ai_provider,
-                    "BLUE_AI_PROFILE": ai_profile,
-                    "BLUE_PATCH_ENABLE": blue_env.get("BLUE_PATCH_ENABLE"),
-                    "BLUE_IDOR_ENFORCE": blue_env.get("BLUE_IDOR_ENFORCE"),
-                    "BLUE_AI_ALLOW_STUB_FALLBACK": blue_env.get("BLUE_AI_ALLOW_STUB_FALLBACK"),
-                    "BLUE_AI_ENABLE": blue_env.get("BLUE_AI_ENABLE", "1"),
-                },
+                "phase": "RED",
+                "msg": "start",
+                "state": "start",
+                "scenario_id": "BUSINESS_COUPON_REUSE",
             },
         )
+        business_probe = run_business_abuse_probe(
+            service_base_urls["site3"] if compose_mode else base_url,
+            run_id,
+            context["red_log"],
+        )
+        record_step(
+            "run_red_business",
+            {
+                "ok": True,
+                "returncode": 0,
+                "duration_ms": 0,
+                "result": business_probe,
+            },
+        )
+        report["outcomes"]["business_replay_blocked"] = bool(business_probe.get("replay_blocked"))
+        emit_event(
+            events_path,
+            {
+                "phase": "RED",
+                "msg": "end",
+                "state": "end",
+                "scenario_id": "BUSINESS_COUPON_REUSE",
+                "outcome": "BLOCKED" if business_probe.get("replay_blocked") else "PARTIAL",
+            },
+        )
+
+        time.sleep(2.0)
+        blue_live_stop = stop_blue_live_watch(blue_live_proc, blue_live_stdout_handle)
+        blue_live_proc = None
+        blue_live_stdout_handle = None
+        record_step("blue_live_stop", blue_live_stop)
+        blue_live_report = read_json(context["blue_live_report"])
+        if int(((blue_live_report.get("summary") or {}).get("findings_count", 0) or 0)) == 0:
+            blue_live_sync_cmd = [
+                sys.executable,
+                "-u",
+                "-m",
+                BLUE_AGENT_MODULE,
+                "watch",
+                "--log",
+                str(log_sources[0]),
+                "--out",
+                str(context["run_dir"] / "blue_live"),
+                "--run-id",
+                f"{run_id}_live_sync",
+                "--interval",
+                "0.1",
+                "--max-iterations",
+                "1",
+            ]
+            blue_live_sync = run_command(blue_live_sync_cmd, env=blue_env, timeout=180)
+            record_step("blue_live_sync", blue_live_sync)
+            blue_live_report = read_json(context["blue_live_report"])
+        emit_event(
+            events_path,
+            {
+                "phase": "BLUE_LIVE",
+                "msg": "end",
+                "state": "end",
+                "outcome": "ok",
+                "report_path": str(context["blue_live_report"]),
+                "findings": int(((blue_live_report.get("summary") or {}).get("findings_count", 0) or 0)),
+            },
+        )
+        report["outcomes"]["blue_live_findings"] = int(((blue_live_report.get("summary") or {}).get("findings_count", 0) or 0))
 
         blue_cmd = [
             sys.executable,
@@ -1217,7 +1492,9 @@ def run_pipeline(
         heal_report = read_json(context["heal_report"])
         blue_metrics = read_blue_metrics_summary(context["blue_metrics"])
         findings_count = int((blue_report.get("summary") or {}).get("findings_count", 0) or 0)
+        memory_count = int((((blue_report.get("summary") or {}).get("memory") or {}).get("incidents_count", 0) or 0))
         report["outcomes"]["blue_findings_count"] = findings_count
+        report["outcomes"]["blue_memory_count"] = memory_count
 
         detect_ms = blue_metrics.get("time_to_detect_ms")
         if isinstance(detect_ms, int):
@@ -1263,7 +1540,7 @@ def run_pipeline(
                 "phase": "BLUE_BLOCK",
                 "msg": "end",
                 "state": "end",
-                "outcome": "blocked" if before_block_status == 429 else "unknown",
+                "outcome": "blocked" if before_block_status in {403, 429} else "unknown",
                 "status_code": before_block_status,
             },
         )
@@ -1362,6 +1639,12 @@ def run_pipeline(
         return 1, report
 
     finally:
+        if blue_live_proc is not None or blue_live_stdout_handle is not None:
+            blue_live_stop = stop_blue_live_watch(blue_live_proc, blue_live_stdout_handle)
+            record_step("blue_live_stop", blue_live_stop)
+            blue_live_proc = None
+            blue_live_stdout_handle = None
+
         if not compose_phase_done:
             finish_compose_phase("error", "ABORTED")
 

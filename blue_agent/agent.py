@@ -37,6 +37,7 @@ from blue_agent.patchers.sqli_patcher import suggest as suggest_sqli
 from blue_agent.replay import replay_from_report
 from blue_agent.response.block_store import BlockStore
 from blue_agent.response.engine import ResponseEngine
+from blue_agent.response.memory_store import MemoryStore
 from blue_agent.report import build_report_payload, write_report
 from blue_agent.state_store import OffsetCursor, OffsetStore
 from blue_agent.verify import verify as verify_pipeline
@@ -176,6 +177,40 @@ def read_events_from_sources(log_path: str | Path | None) -> tuple[list[LogEvent
     return merged, [str(path) for path in used_sources], [str(path) for path in missing_sources]
 
 
+def read_new_events_from_sources(
+    log_path: str | Path | None,
+    cursor_store: OffsetStore,
+) -> tuple[list[LogEvent], list[dict[str, Any]], list[str], list[str]]:
+    used_sources, missing_sources = resolve_log_sources(log_path)
+    merged: list[LogEvent] = []
+    skipped: list[dict[str, Any]] = []
+
+    for source_index, source in enumerate(used_sources, start=1):
+        cursor = cursor_store.get(source)
+        new_events, parse_skipped, new_offset, new_line_no = read_new_events_with_offset(
+            log_path=source,
+            offset=cursor.offset,
+            line_no=cursor.line_no,
+        )
+        cursor_store.set(source, OffsetCursor(offset=new_offset, line_no=new_line_no))
+
+        source_prefix = source_index * 1_000_000
+        for ev in new_events:
+            ev.line_id = source_prefix + ev.line_id
+            ev.data = dict(ev.data or {})
+            ev.data.setdefault("log_source", str(source))
+            merged.append(ev)
+        for item in parse_skipped:
+            adjusted = dict(item)
+            adjusted["log_source"] = str(source)
+            line_id = adjusted.get("line_id")
+            if isinstance(line_id, int):
+                adjusted["line_id"] = source_prefix + line_id
+            skipped.append(adjusted)
+
+    return merged, skipped, [str(path) for path in used_sources], [str(path) for path in missing_sources]
+
+
 def resolve_blocks_path(root: Path | None = None) -> Path:
     base = root or repo_root()
     env_path = os.getenv("BLUE_BLOCKS_PATH", "").strip()
@@ -185,6 +220,17 @@ def resolve_blocks_path(root: Path | None = None) -> Path:
             candidate = base / candidate
         return candidate.resolve()
     return (base / "blue_agent" / "state" / "blocks.json").resolve()
+
+
+def resolve_memory_path(root: Path | None = None) -> Path:
+    base = root or repo_root()
+    env_path = os.getenv("BLUE_MEMORY_PATH", "").strip()
+    if env_path:
+        candidate = Path(env_path)
+        if not candidate.is_absolute():
+            candidate = base / candidate
+        return candidate.resolve()
+    return (base / "blue_agent" / "state" / "attack_memory.json").resolve()
 
 
 def target_for_finding(finding: dict[str, Any], default_target: str, targets_map: dict[str, str]) -> str:
@@ -323,6 +369,59 @@ def finding_signature(finding: dict[str, Any]) -> str:
         if isinstance(first, dict):
             first_line = first.get("line_id")
     return f"{finding.get('type')}|{finding.get('severity')}|{finding.get('target_hint')}|{first_line}"
+
+
+def remember_findings(
+    findings: list[dict[str, Any]],
+    events_by_line: dict[int, LogEvent],
+    *,
+    root: Path | None = None,
+    source: str = "blue_agent",
+) -> dict[str, Any]:
+    memory_store = MemoryStore(resolve_memory_path(root))
+    incidents: list[dict[str, Any]] = []
+    for finding in findings:
+        context = ResponseEngine._context_from_finding(finding, events_by_line)
+        endpoint = str(context.get("endpoint") or _finding_endpoint(finding, events_by_line)).strip()
+        block_scope = ""
+        block_value = ""
+        for scope in ("session_id", "user_id", "ip", "endpoint"):
+            value = str(context.get(scope) or "").strip()
+            if value:
+                block_scope = scope
+                block_value = value
+                break
+        incidents.append(
+            {
+                "signature": finding_signature(finding),
+                "type": str(finding.get("type") or "").strip(),
+                "site": str(finding.get("site") or "").strip(),
+                "endpoint": endpoint,
+                "severity": str(finding.get("severity") or "").strip(),
+                "reason": str(finding.get("recommended_fix") or "").strip(),
+                "status": "detected",
+                "source": source,
+                "block_scope": block_scope,
+                "block_value": block_value,
+                "ip": str(context.get("ip") or "").strip(),
+                "user_id": str(context.get("user_id") or "").strip(),
+                "session_id": str(context.get("session_id") or "").strip(),
+                "object_id": "",
+                "details": {
+                    "target_hint": str(finding.get("target_hint") or ""),
+                    "confidence": finding.get("confidence"),
+                    "chain_id": finding.get("chain_id"),
+                },
+            }
+        )
+    if not incidents:
+        return {
+            "changed": 0,
+            "memory_hits": 0,
+            "incidents_count": len(memory_store.recent(limit=500)),
+            "memory_path": str(resolve_memory_path(root)),
+        }
+    return memory_store.upsert_many(incidents)
 
 
 def _autopilot_state_path(root: Path) -> Path:
@@ -548,6 +647,7 @@ def run_detect(
     chains, line_to_chain = correlate_chains(events)
     attach_chain_ids(findings, line_to_chain)
     evidence_map = {ev.line_id: ev for ev in events}
+    memory_summary = remember_findings(findings, evidence_map, root=repo_root(), source="blue_detect")
 
     if ai_cfg.enabled:
         client: AIClient | None = None
@@ -587,6 +687,7 @@ def run_detect(
         ai_provider_used=ai_provider_used,
         ai_error=ai_error,
         ai_fallback_used=ai_fallback_used,
+        memory_summary=memory_summary,
     )
     report_path = write_report(out_dir, payload)
     runner.finish_detect(
@@ -758,6 +859,8 @@ def autopilot_tick(log_path: str, out_dir: str, run_id: str) -> dict[str, Any]:
         )
         runner.finish_block(blocked_count=int(block_result.get("blocked_count", 0)))
 
+    memory_summary = remember_findings(findings, events_by_line, root=root, source="blue_autopilot")
+
     if shared_blocks_path.exists():
         try:
             out_blocks_path.write_text(shared_blocks_path.read_text(encoding="utf-8"), encoding="utf-8")
@@ -786,6 +889,7 @@ def autopilot_tick(log_path: str, out_dir: str, run_id: str) -> dict[str, Any]:
         ai_provider_used=ai_provider_used,
         ai_error=ai_error,
         ai_fallback_used=ai_fallback_used,
+        memory_summary=memory_summary,
     )
     report_path = write_report(out_path, payload)
 
@@ -1507,11 +1611,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     out_dir = resolve_out_dir(run_id=run_id, out=args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    log_path = Path(args.log)
-    if not log_path.is_absolute():
-        log_path = repo_root() / log_path
     cursor_store = OffsetStore()
-    cursor = cursor_store.get(log_path)
 
     metrics = RunMetrics(run_id=run_id, out_dir=out_dir)
     shared_blocks_path = resolve_blocks_path(repo_root())
@@ -1533,16 +1633,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
     try:
         while True:
             iterations += 1
-            new_events, parse_skipped, new_offset, new_line_no = read_new_events_with_offset(
-                log_path=log_path,
-                offset=cursor.offset,
-                line_no=cursor.line_no,
-            )
-            cursor = OffsetCursor(offset=new_offset, line_no=new_line_no)
-            cursor_store.set(log_path, cursor)
+            new_events, parse_skipped, used_sources, missing_sources = read_new_events_from_sources(args.log, cursor_store)
 
             if not new_events and not parse_skipped:
-                metrics.write_event("WATCH_IDLE", offset=cursor.offset, line_no=cursor.line_no)
+                metrics.write_event("WATCH_IDLE", sources=used_sources, missing_sources=missing_sources)
                 if args.max_iterations and iterations >= args.max_iterations:
                     break
                 time.sleep(args.interval)
@@ -1614,6 +1708,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 )
                 metrics.finish_block(blocked_count=int(block_result.get("blocked_count", 0)))
 
+            memory_summary = remember_findings(findings, events_by_line, root=repo_root(), source="blue_watch")
+
             if shared_blocks_path.exists():
                 try:
                     out_blocks_path.write_text(shared_blocks_path.read_text(encoding="utf-8"), encoding="utf-8")
@@ -1634,11 +1730,13 @@ def cmd_watch(args: argparse.Namespace) -> int:
             total_events_processed += len(new_events)
             payload = build_report_payload(
                 run_id=run_id,
-                log_path=str(log_path),
+                log_path=str(args.log),
                 events_processed=total_events_processed,
                 findings=rolling_findings,
                 chains=chains,
                 skipped=rolling_skipped,
+                log_sources_used=used_sources,
+                log_sources_missing=missing_sources,
                 ai_enabled=ai_settings.enabled,
                 ai_provider=ai_provider_used_for_report,
                 ai_model=ai_settings.model,
@@ -1646,6 +1744,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 ai_provider_used=ai_provider_used_for_report,
                 ai_error=ai_error_for_report,
                 ai_fallback_used=ai_fallback_used_for_report,
+                memory_summary=memory_summary,
             )
             report_path = write_report(out_dir, payload)
 
@@ -1657,10 +1756,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 findings=len(findings),
                 blocked_count=int(block_result.get("blocked_count", 0)),
                 active_blocks=int(block_result.get("active_blocks", 0)),
+                memory_hits=int(memory_summary.get("memory_hits", 0)),
+                memory_incidents=int(memory_summary.get("incidents_count", 0)),
                 report_path=str(report_path),
                 blocks_path=str(block_result.get("blocks_path", shared_blocks_path)),
-                offset=cursor.offset,
-                line_no=cursor.line_no,
+                sources=used_sources,
+                missing_sources=missing_sources,
             )
 
             if args.max_iterations and iterations >= args.max_iterations:

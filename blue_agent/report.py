@@ -71,6 +71,7 @@ def build_report_payload(
     ai_provider_used: str | None = None,
     ai_error: dict[str, Any] | None = None,
     ai_fallback_used: bool = False,
+    memory_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     normalized = [normalize_finding(f) for f in findings]
     normalized_chains = [normalize_chain(c) for c in chains]
@@ -102,6 +103,7 @@ def build_report_payload(
             "ai_error": ai_error,
             "ai_fallback_used": bool(ai_fallback_used),
             "ai_model": ai_model,
+            "memory": memory_summary or {},
         },
         "findings": normalized,
         "chains": normalized_chains,

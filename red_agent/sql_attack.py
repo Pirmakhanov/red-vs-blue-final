@@ -23,6 +23,11 @@ def resolve_red_log_path() -> Path:
     return Path(os.getenv("RED_LOG", str(DEFAULT_RED_LOG)))
 
 
+def resolve_red_session_id() -> str:
+    run_id = str(os.getenv("RUN_ID") or "manual").strip() or "manual"
+    return str(os.getenv("RED_SESSION_ID") or f"red-sqli-{run_id}").strip()
+
+
 def append_jsonl(path: Path, payload: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
@@ -48,6 +53,7 @@ def attack_sql_injection(base_url: str | None = None) -> dict:
         "username": "admin",
         "password": "' OR '1'='1",
     }
+    session_id = resolve_red_session_id()
 
     log_red_event(
         "RED_ATTACK_ATTEMPT",
@@ -64,7 +70,7 @@ def attack_sql_injection(base_url: str | None = None) -> dict:
         response = requests.post(
             url,
             data=payload,
-            headers={"X-Request-ID": request_id},
+            headers={"X-Request-ID": request_id, "X-Session-Id": session_id},
             timeout=5,
         )
     except requests.RequestException as exc:

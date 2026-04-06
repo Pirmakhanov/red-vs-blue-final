@@ -22,6 +22,7 @@ services:
       PORT: "5000"
       SITE_LOG_PATH: /workspace/logs/run_${RUN_ID:-manual}/server_site1.log
       BLUE_BLOCKS_PATH: /workspace/logs/run_${RUN_ID:-manual}/blocks.json
+      BLUE_MEMORY_PATH: /workspace/logs/run_${RUN_ID:-manual}/attack_memory.json
     ports:
       - "5001:5000"
     volumes:
@@ -51,6 +52,7 @@ services:
       PORT: "5000"
       SITE_LOG_PATH: /workspace/logs/run_${RUN_ID:-manual}/server_site2.log
       BLUE_BLOCKS_PATH: /workspace/logs/run_${RUN_ID:-manual}/blocks.json
+      BLUE_MEMORY_PATH: /workspace/logs/run_${RUN_ID:-manual}/attack_memory.json
     ports:
       - "5002:5000"
     volumes:
@@ -80,6 +82,7 @@ services:
       PORT: "5000"
       SITE_LOG_PATH: /workspace/logs/run_${RUN_ID:-manual}/server_site3.log
       BLUE_BLOCKS_PATH: /workspace/logs/run_${RUN_ID:-manual}/blocks.json
+      BLUE_MEMORY_PATH: /workspace/logs/run_${RUN_ID:-manual}/attack_memory.json
     ports:
       - "5003:5000"
     volumes:
@@ -168,6 +171,7 @@ services:
       BLUE_RUN_ID: ${RUN_ID:-manual}_blue
       BLUE_LOG_DIR: /workspace/logs/run_${RUN_ID:-manual}
       BLUE_BLOCKS_PATH: /workspace/logs/run_${RUN_ID:-manual}/blocks.json
+      BLUE_MEMORY_PATH: /workspace/logs/run_${RUN_ID:-manual}/attack_memory.json
       BLUE_OFFSET_PATH: /workspace/logs/run_${RUN_ID:-manual}/blue_offsets.json
       BLUE_LOG_SOURCES: /workspace/logs/run_${RUN_ID:-manual}/server_site1.log;/workspace/logs/run_${RUN_ID:-manual}/server_site2.log;/workspace/logs/run_${RUN_ID:-manual}/server_site3.log
       BLUE_PATCH_ENABLE: ${BLUE_PATCH_ENABLE:-0}

@@ -16,10 +16,15 @@ def detect(events: list[LogEvent], min_reuse: int = 2) -> tuple[list[dict[str, A
     skipped: list[dict[str, Any]] = []
 
     coupon_events: list[LogEvent] = []
+    blocked_reuse_events: list[LogEvent] = []
     for ev in events:
         action = str(ev.action or ev.data.get("action") or "").strip().lower()
         coupon_id = ev.data.get("coupon_id")
         if ev.site != SITE_C_NAME:
+            continue
+        if action == "coupon_reuse_blocked":
+            if ev.user_id and coupon_id is not None:
+                blocked_reuse_events.append(ev)
             continue
         if action != "apply_coupon":
             continue
@@ -29,7 +34,7 @@ def detect(events: list[LogEvent], min_reuse: int = 2) -> tuple[list[dict[str, A
             continue
         coupon_events.append(ev)
 
-    if not coupon_events:
+    if not coupon_events and not blocked_reuse_events:
         skipped.append({"detector": "business_abuse", "reason": "missing_coupon_apply_signals"})
         return findings, skipped
 
@@ -42,6 +47,9 @@ def detect(events: list[LogEvent], min_reuse: int = 2) -> tuple[list[dict[str, A
         if len(rows) >= min_reuse:
             rows.sort(key=lambda x: x.line_id)
             hits.extend(rows[: min(len(rows), 4)])
+
+    if not hits and blocked_reuse_events:
+        hits = blocked_reuse_events[:4]
 
     if not hits:
         skipped.append({"detector": "business_abuse", "reason": "coupon_reuse_not_detected"})

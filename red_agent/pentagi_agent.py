@@ -151,6 +151,7 @@ def run_pentagi_sqli_strategy(
     usernames = _split_csv(os.getenv("RED_PENTAGI_USERNAMES"), DEFAULT_USERNAMES)
     payloads = _split_csv(os.getenv("RED_PENTAGI_SQLI_PAYLOADS"), DEFAULT_SQLI_PAYLOADS)
     timeout_sec = max(1, int(os.getenv("RED_PENTAGI_TIMEOUT_SEC", str(DEFAULT_TIMEOUT_SEC))))
+    session_id = str(os.getenv("RED_SESSION_ID") or f"red-sqli-{os.getenv('RUN_ID', 'manual')}").strip()
 
     profile = _load_profile()
     log_red_event(
@@ -190,7 +191,7 @@ def run_pentagi_sqli_strategy(
                     response = requests.post(
                         target_url,
                         data={"username": username, "password": password_payload},
-                        headers={"X-Request-ID": request_id},
+                        headers={"X-Request-ID": request_id, "X-Session-Id": session_id},
                         timeout=timeout_sec,
                     )
                     status_code = response.status_code

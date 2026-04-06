@@ -7,8 +7,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from blue_agent.response.block_store import BlockStore
+from blue_agent.response.memory_store import MemoryStore
+
 
 DEFAULT_BLOCKS_PATH = Path(__file__).resolve().parents[1] / "blue_agent" / "state" / "blocks.json"
+DEFAULT_MEMORY_PATH = Path(__file__).resolve().parents[1] / "blue_agent" / "state" / "attack_memory.json"
 CACHE_TTL_SEC = 1.5
 
 _CACHE: dict[str, Any] = {
@@ -26,6 +30,15 @@ def _resolve_blocks_path(blocks_path: str | Path | None = None) -> Path:
     if env_path:
         return Path(env_path)
     return DEFAULT_BLOCKS_PATH
+
+
+def resolve_memory_path(memory_path: str | Path | None = None) -> Path:
+    if memory_path:
+        return Path(memory_path)
+    env_path = os.getenv("BLUE_MEMORY_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    return DEFAULT_MEMORY_PATH
 
 
 def _guard_enabled() -> bool:
@@ -131,6 +144,86 @@ def _request_ip(request: Any) -> str:
     if forwarded:
         return forwarded.split(",")[0].strip()
     return str(getattr(request, "remote_addr", "") or "")
+
+
+def remember_incident(
+    *,
+    request: Any,
+    attack_type: str,
+    site: str,
+    endpoint: str,
+    signature: str,
+    severity: str = "high",
+    reason: str = "",
+    status: str = "detected",
+    source: str = "inline_guard",
+    user_id: str | None = None,
+    session_id: str | None = None,
+    object_id: str | None = None,
+    details: dict[str, Any] | None = None,
+    block_scope: str | None = None,
+    block_value: str | None = None,
+    ttl_sec: int = 900,
+    blocks_path: str | Path | None = None,
+    memory_path: str | Path | None = None,
+) -> dict[str, Any]:
+    ip = _request_ip(request)
+    memory_store = MemoryStore(resolve_memory_path(memory_path))
+    memory_result = memory_store.upsert_many(
+        [
+            {
+                "signature": signature,
+                "type": attack_type,
+                "site": site,
+                "endpoint": endpoint,
+                "severity": severity,
+                "reason": reason,
+                "status": status,
+                "source": source,
+                "block_scope": block_scope or "",
+                "block_value": block_value or "",
+                "ip": ip,
+                "user_id": str(user_id or "").strip(),
+                "session_id": str(session_id or "").strip(),
+                "object_id": str(object_id or "").strip(),
+                "details": details or {},
+            }
+        ]
+    )
+
+    block_result: dict[str, Any] = {
+        "changed": 0,
+        "active_blocks": len(load_blocks(blocks_path=blocks_path)),
+        "blocks_path": str(_resolve_blocks_path(blocks_path)),
+    }
+    if block_scope and block_value and ttl_sec > 0:
+        block_result = BlockStore(_resolve_blocks_path(blocks_path)).upsert_many(
+            [
+                {
+                    "scope": block_scope,
+                    "value": str(block_value),
+                    "ttl_sec": int(ttl_sec),
+                    "reason": reason or f"inline_block:{attack_type}",
+                    "finding_type": attack_type,
+                    "severity": severity,
+                    "meta": {
+                        "site": site,
+                        "endpoint": endpoint,
+                        "source": source,
+                        "memory_signature": signature,
+                    },
+                }
+            ]
+        )
+
+    updated = memory_result.get("updated", [])
+    latest = updated[-1] if updated else {}
+    return {
+        "memory_hit": int(latest.get("times_seen", 1) or 1) > 1,
+        "times_seen": int(latest.get("times_seen", 1) or 1),
+        "memory_result": memory_result,
+        "block_result": block_result,
+    }
 
 
 def is_blocked(

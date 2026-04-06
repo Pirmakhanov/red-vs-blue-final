@@ -69,3 +69,22 @@ def get_profile(profile_id: int) -> Profile | None:
         name=str(row["name"]),
         secret=str(row["secret"]),
     )
+
+
+def list_profiles() -> list[Profile]:
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, owner_id, name, secret FROM profiles ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        Profile(
+            id=int(row["id"]),
+            owner_id=int(row["owner_id"]),
+            name=str(row["name"]),
+            secret=str(row["secret"]),
+        )
+        for row in rows
+    ]

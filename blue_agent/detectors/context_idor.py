@@ -36,7 +36,8 @@ def detect(events: list[LogEvent]) -> tuple[list[dict[str, Any]], list[dict[str,
         owner_mismatch = (ev.owner_match is False) or (
             bool(ev.owner_id) and bool(ev.user_id) and ev.owner_id != ev.user_id
         )
-        if allowed and owner_mismatch:
+        blocked_inline = owner_mismatch and ev.status in {403, 429}
+        if (allowed and owner_mismatch) or blocked_inline:
             hits.append(ev)
 
     if not hits:
