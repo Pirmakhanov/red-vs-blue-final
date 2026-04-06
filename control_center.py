@@ -243,6 +243,8 @@ PHASE_LABELS = {
     "COMPOSE_UP": "Запуск Compose",
     "HEALTH_CHECK": "Проверка доступности",
     "RED": "Атака Red",
+    "RED_REPLAY": "Повтор атаки Red",
+    "BLUE_LIVE": "Live-мониторинг Blue",
     "BLUE_CONFIG": "Настройка логов Blue",
     "BLUE_ENV": "Подготовка окружения Blue",
     "BLUE_DETECT": "Обнаружение Blue",
@@ -362,6 +364,95 @@ def set_badge(badge: ft.Container, text_control: ft.Text, label: str, bgcolor: s
     badge.bgcolor = bgcolor
 
 
+def style_dashboard_control(control: ft.Control, *, hint_text: str | None = None):
+    if hasattr(control, "label"):
+        try:
+            control.label = None
+        except Exception:
+            pass
+    if hint_text is not None and hasattr(control, "hint_text"):
+        try:
+            control.hint_text = hint_text
+        except Exception:
+            pass
+    if hasattr(control, "border_color"):
+        try:
+            control.border_color = "#253246"
+        except Exception:
+            pass
+    if hasattr(control, "focused_border_color"):
+        try:
+            control.focused_border_color = "#9FEF00"
+        except Exception:
+            pass
+    if hasattr(control, "bgcolor"):
+        try:
+            control.bgcolor = "#0B121B"
+        except Exception:
+            pass
+    if hasattr(control, "color"):
+        try:
+            control.color = "#E6EDF7"
+        except Exception:
+            pass
+    if hasattr(control, "text_style"):
+        try:
+            current_style = getattr(control, "text_style", None)
+            if current_style is None:
+                control.text_style = ft.TextStyle(size=15, color="#E6EDF7")
+        except Exception:
+            pass
+    return control
+
+
+def build_control_shell(
+    title: str,
+    control: ft.Control,
+    *,
+    helper: str | None = None,
+    width: int | None = None,
+    col: dict[str, int] | None = None,
+    accent: str = "#9FEF00",
+) -> ft.Container:
+    helper_control = ft.Text(helper, size=11, color="#6F8198") if helper else None
+    column_items: list[ft.Control] = [control]
+    if helper_control is not None:
+        column_items.append(helper_control)
+    return ft.Container(
+        width=width,
+        col=col,
+        content=ft.Column(
+            column_items,
+            spacing=4,
+        ),
+    )
+
+
+def style_action_button(button: ft.Control, *, primary: bool = False):
+    style = getattr(ft, "ButtonStyle", None)
+    if style is not None and hasattr(button, "style"):
+        try:
+            button.style = style(
+                bgcolor="#9FEF00" if primary else "#141E2B",
+                color="#08110A" if primary else "#D8E1EC",
+                padding=padding_symmetric(horizontal=18, vertical=14),
+            )
+            return button
+        except Exception:
+            pass
+    if hasattr(button, "bgcolor"):
+        try:
+            button.bgcolor = "#9FEF00" if primary else "#141E2B"
+        except Exception:
+            pass
+    if hasattr(button, "color"):
+        try:
+            button.color = "#08110A" if primary else "#D8E1EC"
+        except Exception:
+            pass
+    return button
+
+
 def build_top_controls(
     header: ft.Control,
     config_rows: list[ft.Control],
@@ -374,13 +465,16 @@ def build_top_controls(
         content_items.append(progress_row)
     return ft.Container(
         content=ft.Column(
-            content_items,
-            spacing=10,
+            [
+                ft.Container(height=3, bgcolor="#9FEF00", border_radius=99),
+                *content_items,
+            ],
+            spacing=12,
         ),
-        padding=14,
-        border_radius=18,
-        bgcolor="#101826",
-        border=border_all(1, "#223248"),
+        padding=18,
+        border_radius=20,
+        bgcolor="#0E141D",
+        border=border_all(1, "#1E2A3A"),
     )
 
 
@@ -687,6 +781,7 @@ def scenario_label(scenario_id: str | None) -> str:
         "SQLI_LOGIN_BYPASS": "Попытка SQLi-обхода входа",
         "IDOR_PROFILE_CROSS_USER": "Попытка IDOR-доступа к профилю",
         "BUSINESS_LOGIC_ABUSE": "Попытка злоупотребления бизнес-логикой",
+        "BUSINESS_COUPON_REUSE": "Попытка повторного использования купона",
     }
     if raw in mapping:
         return mapping[raw]
@@ -748,6 +843,16 @@ def render_red_event(event: dict[str, Any]) -> str:
             outcome_text = outcome.replace("_", " ").lower()
             return f"{scenario} завершена с результатом: {outcome_text}."
         return f"{scenario} завершена."
+    if phase == "RED_REPLAY" and state == "start":
+        return f"Повтор сценария «{scenario}» начался."
+    if phase == "RED_REPLAY" and state == "end":
+        status_code = event.get("status_code")
+        if outcome:
+            outcome_text = outcome.replace("_", " ").lower()
+            if status_code:
+                return f"Повтор сценария «{scenario}» завершён с результатом: {outcome_text} (HTTP {status_code})."
+            return f"Повтор сценария «{scenario}» завершён с результатом: {outcome_text}."
+        return f"Повтор сценария «{scenario}» завершён."
     return describe_event(event["raw"])
 
 def render_blue_event(event: dict[str, Any]) -> str:
@@ -755,6 +860,13 @@ def render_blue_event(event: dict[str, Any]) -> str:
     state = event["state"]
     outcome = event["outcome"]
 
+    if phase == "BLUE_LIVE" and state == "start":
+        return "Blue включил live-мониторинг и начал следить за атаками в реальном времени."
+    if phase == "BLUE_LIVE" and state == "end":
+        findings = event["raw"].get("findings")
+        if isinstance(findings, int):
+            return f"Blue завершил live-мониторинг: найдено {findings} подозрительных эпизода(ов)."
+        return "Blue завершил live-мониторинг."
     if phase == "BLUE_CONFIG":
         sources = event["raw"].get("log_sources") or []
         if sources:
@@ -915,7 +1027,7 @@ def main(page: ft.Page):
     page.theme_mode = ft.ThemeMode.DARK
     page.window_width = 1380
     page.window_height = 980
-    page.bgcolor = "#0B0F14"
+    page.bgcolor = "#0A0F15"
     try:
         page.padding = 16
     except Exception:
@@ -948,7 +1060,11 @@ def main(page: ft.Page):
             "active_phases": {},
             "step": "Ожидание реакции Blue",
             "log_sources": [],
+            "live_text": "Live-мониторинг ещё не запускался.",
             "block_text": "Защитные действия пока не применялись.",
+            "inline_text": "Inline-блокировки пока не зафиксированы.",
+            "memory_text": "Память инцидентов пока пуста.",
+            "replay_text": "Повторные атаки пока не проверялись.",
             "patch_text": "Исправления пока не выполнялись.",
             "verify_text": "Проверка ещё не запускалась.",
             "detail": "Blue пока бездействует.",
@@ -985,6 +1101,12 @@ def main(page: ft.Page):
             "blue_detected": False,
             "findings_count": None,
             "block_count": None,
+            "live_findings": None,
+            "memory_count": None,
+            "memory_hits": None,
+            "inline_blocked_count": None,
+            "idor_replay_status": None,
+            "business_replay_blocked": None,
             "patch_outcome": None,
             "verify_outcome": None,
             "tests_outcome": None,
@@ -1026,6 +1148,16 @@ def main(page: ft.Page):
     pytest_args_input = ft.TextField(label="Аргументы pytest", value="-q", expand=True)
     no_build_input = ft.Checkbox(label="Пропустить пересборку Docker (--no-build)", value=False)
 
+    style_dashboard_control(run_id_input, hint_text="Оставьте пустым для авто-генерации")
+    style_dashboard_control(host_input, hint_text="127.0.0.1")
+    style_dashboard_control(port_input, hint_text="Порт нужен только для legacy-режима")
+    style_dashboard_control(blue_model_input, hint_text="Например: qwen2.5-coder:7b")
+    style_dashboard_control(health_timeout_input, hint_text="15")
+    style_dashboard_control(pytest_args_input, hint_text="-q")
+    style_dashboard_control(red_provider_input)
+    style_dashboard_control(blue_provider_input)
+    style_dashboard_control(blue_profile_input)
+
     status_badge, status_text = make_status_badge("READY", "#183021", text_color="#81C784")
     red_badge, red_badge_text = make_status_badge("IDLE", "#3A2323", text_color="#FFAB91")
     blue_badge, blue_badge_text = make_status_badge("IDLE", "#1E2F48", text_color="#90CAF9")
@@ -1055,6 +1187,8 @@ def main(page: ft.Page):
 
     open_report_button = make_button("Открыть отчёт", I("DESCRIPTION"), lambda e: open_report())
     open_folder_button = make_button("Открыть папку запуска", I("FOLDER_OPEN"), lambda e: open_run_folder())
+    style_action_button(open_report_button, primary=False)
+    style_action_button(open_folder_button, primary=False)
     open_report_button.disabled = True
     open_folder_button.disabled = True
 
@@ -1218,7 +1352,11 @@ def main(page: ft.Page):
             "active_phases": {},
             "step": "Ожидание реакции Blue",
             "log_sources": [],
+            "live_text": "Live-мониторинг ещё не запускался.",
             "block_text": "Защитные действия пока не применялись.",
+            "inline_text": "Inline-блокировки пока не зафиксированы.",
+            "memory_text": "Память инцидентов пока пуста.",
+            "replay_text": "Повторные атаки пока не проверялись.",
             "patch_text": "Исправления пока не выполнялись.",
             "verify_text": "Проверка ещё не запускалась.",
             "detail": "Blue пока бездействует.",
@@ -1255,6 +1393,12 @@ def main(page: ft.Page):
             "blue_detected": False,
             "findings_count": None,
             "block_count": None,
+            "live_findings": None,
+            "memory_count": None,
+            "memory_hits": None,
+            "inline_blocked_count": None,
+            "idor_replay_status": None,
+            "business_replay_blocked": None,
             "patch_outcome": None,
             "verify_outcome": None,
             "tests_outcome": None,
@@ -1309,7 +1453,11 @@ def main(page: ft.Page):
         blue_detail_text.value = (
             f"{blue_state['detail']}\n"
             f"Источники логов: {sources_text}\n"
+            f"Live-режим: {blue_state['live_text']}\n"
             f"Блокировка: {blue_state['block_text']}\n"
+            f"Inline-защита: {blue_state['inline_text']}\n"
+            f"Память инцидентов: {blue_state['memory_text']}\n"
+            f"Replay: {blue_state['replay_text']}\n"
             f"Исправление: {blue_state['patch_text']}\n"
             f"Проверка: {blue_state['verify_text']}"
         )
@@ -1323,6 +1471,7 @@ def main(page: ft.Page):
             ("Запуск инициализирован", summary["started"]),
             ("Docker готов", summary["docker_ready"]),
             ("Сервисы здоровы", summary["compose_ready"] and bool(summary["health_ok"])),
+            ("Blue live-мониторинг завершён", isinstance(summary["live_findings"], int)),
             ("Сценарии Red выполнены", bool(summary["red_outcomes"])),
             ("Обнаружение Blue завершено", system_state["blue_detect_done"]),
             ("Этап блокировки Blue завершён", summary["block_stage_done"]),
@@ -1382,6 +1531,10 @@ def main(page: ft.Page):
         elif phase == "HEALTH_CHECK" and state_name == "end" and event["raw"].get("ok"):
             system_state["services_ready"] = summary["compose_ready"] and bool(summary["health_ok"])
             system_state["step"] = f"Health-check пройден для {event.get('site') or 'сервиса'}"
+        elif phase == "BLUE_LIVE" and state_name == "start":
+            system_state["step"] = "Blue начал live-мониторинг"
+        elif phase == "BLUE_LIVE" and state_name == "end":
+            system_state["step"] = "Blue завершил live-мониторинг"
         elif phase == "RED" and state_name == "end":
             system_state["red_done"] = bool(summary["red_outcomes"])
             system_state["step"] = "Выполнение Red завершено"
@@ -1438,6 +1591,9 @@ def main(page: ft.Page):
             if summary["log_sources"]:
                 lines.append(f"Blue отслеживал {len(summary['log_sources'])} источник(ов) логов по сервисам.")
 
+            if isinstance(summary["live_findings"], int):
+                lines.append(f"Blue в live-режиме зафиксировал {summary['live_findings']} подозрительных эпизода(ов) ещё во время атаки.")
+
             if summary["blue_detected"]:
                 if isinstance(summary["findings_count"], int):
                     lines.append(f"Blue обнаружил подозрительную активность и зафиксировал {summary['findings_count']} находки(ок).")
@@ -1450,6 +1606,31 @@ def main(page: ft.Page):
                     lines.append(f"Blue применил {block_count} адресных защитных блокировок(ки).")
                 else:
                     lines.append("Blue завершил анализ реакции без добавления новой блокировки.")
+
+            inline_blocked_count = summary["inline_blocked_count"]
+            if isinstance(inline_blocked_count, int) and inline_blocked_count > 0:
+                lines.append(f"Inline-защита остановила {inline_blocked_count} атакующих запросов ещё до выдачи данных.")
+
+            memory_count = summary["memory_count"]
+            memory_hits = summary["memory_hits"]
+            if isinstance(memory_count, int) and memory_count > 0:
+                memory_line = f"Blue сохранил в память {memory_count} сигнатур(ы) инцидентов"
+                if isinstance(memory_hits, int):
+                    memory_line += f", из них повторно замеченных: {memory_hits}"
+                lines.append(f"{memory_line}.")
+
+            idor_replay_status = summary["idor_replay_status"]
+            if isinstance(idor_replay_status, int):
+                if idor_replay_status in {403, 429}:
+                    lines.append(f"Replay IDOR был остановлен повторно с кодом HTTP {idor_replay_status}.")
+                else:
+                    lines.append(f"Replay IDOR завершился кодом HTTP {idor_replay_status}.")
+
+            business_replay_blocked = summary["business_replay_blocked"]
+            if business_replay_blocked is True:
+                lines.append("Повторное злоупотребление купоном было заблокировано до повторного применения скидки.")
+            elif business_replay_blocked is False:
+                lines.append("Повторное злоупотребление купоном не было заблокировано.")
 
             patch_outcome = str(summary["patch_outcome"] or "").strip().lower()
             if patch_outcome == "noop":
@@ -1528,6 +1709,19 @@ def main(page: ft.Page):
             summary["verify_outcome"] = outcomes.get("blue_verify_state")
         if outcomes.get("pytest_pass") is not None:
             summary["tests_outcome"] = "pass" if outcomes.get("pytest_pass") else "fail"
+        if outcomes.get("blue_live_findings") is not None:
+            summary["live_findings"] = int(outcomes.get("blue_live_findings") or 0)
+            dashboard_state["blue"]["live_text"] = f"Live-мониторинг зафиксировал эпизодов: {summary['live_findings']}."
+        if outcomes.get("blue_memory_count") is not None:
+            summary["memory_count"] = int(outcomes.get("blue_memory_count") or 0)
+            dashboard_state["blue"]["memory_text"] = f"Сохранено сигнатур атак: {summary['memory_count']}."
+        if outcomes.get("idor_replay_status") is not None:
+            summary["idor_replay_status"] = outcomes.get("idor_replay_status")
+            dashboard_state["blue"]["replay_text"] = f"Replay IDOR завершился с HTTP {summary['idor_replay_status']}."
+        if outcomes.get("business_replay_blocked") is not None:
+            summary["business_replay_blocked"] = bool(outcomes.get("business_replay_blocked"))
+            if summary["business_replay_blocked"]:
+                dashboard_state["blue"]["replay_text"] = "Replay IDOR остановлен, а повторное злоупотребление купоном тоже заблокировано."
 
         blue_step = ((report.get("steps") or {}).get("run_blue_defend") or {}).get("result") or {}
         block = blue_step.get("block") or {}
@@ -1571,6 +1765,31 @@ def main(page: ft.Page):
             if summary["findings_count"] is not None:
                 dashboard_state["blue"]["detail"] = f"Blue завершил анализ с количеством находок: {summary['findings_count']}."
 
+        attack_memory = load_json_if_exists(paths.get("attack_memory"))
+        incidents = attack_memory.get("incidents") or []
+        if isinstance(incidents, list):
+            inline_blocked_count = sum(1 for item in incidents if str((item or {}).get("status") or "").strip().lower() == "blocked_inline")
+            memory_hits = sum(1 for item in incidents if int((item or {}).get("times_seen") or 0) > 1)
+            summary["inline_blocked_count"] = inline_blocked_count
+            summary["memory_hits"] = memory_hits
+            if summary.get("memory_count") is None:
+                summary["memory_count"] = len(incidents)
+            if inline_blocked_count > 0:
+                dashboard_state["blue"]["inline_text"] = f"Запросов остановлено inline до ответа: {inline_blocked_count}."
+            if summary.get("memory_count") is not None:
+                dashboard_state["blue"]["memory_text"] = (
+                    f"Сохранено сигнатур атак: {summary['memory_count']}. Повторно замеченных: {memory_hits}."
+                )
+            replay_bits = []
+            if isinstance(summary.get("idor_replay_status"), int):
+                replay_bits.append(f"IDOR replay -> HTTP {summary['idor_replay_status']}")
+            if summary.get("business_replay_blocked") is True:
+                replay_bits.append("купонный replay -> заблокирован")
+            elif summary.get("business_replay_blocked") is False:
+                replay_bits.append("купонный replay -> не заблокирован")
+            if replay_bits:
+                dashboard_state["blue"]["replay_text"] = "; ".join(replay_bits)
+
         heal_report = load_json_if_exists(paths.get("heal_report"))
         if heal_report:
             proposal_count = heal_report.get("proposal_count")
@@ -1596,7 +1815,7 @@ def main(page: ft.Page):
 
     def update_red_panel(event: dict[str, Any]):
         red_state = dashboard_state["red"]
-        if event["phase"] != "RED":
+        if event["phase"] not in {"RED", "RED_REPLAY"}:
             return
 
         line = render_red_event(event)
@@ -1616,7 +1835,8 @@ def main(page: ft.Page):
             scenario = scenario_label(event.get("scenario_id"))
             outcome = str(event.get("outcome") or "").strip()
             if scenario:
-                red_state["outcomes"][scenario] = outcome or "completed"
+                outcome_key = f"{scenario} (replay)" if event["phase"] == "RED_REPLAY" else scenario
+                red_state["outcomes"][outcome_key] = outcome or "completed"
             red_state["status"] = "DONE" if red_state["active_count"] == 0 else "RUNNING"
             red_state["step"] = line if red_state["active_count"] else "Последовательность атак завершена"
 
@@ -1633,14 +1853,16 @@ def main(page: ft.Page):
         blue_state["detail"] = line
         blue_state["started"] = True
 
-        phase_priority = ["BLUE_DETECT", "BLUE_BLOCK", "BLUE_PATCH", "BLUE_VERIFY"]
+        phase_priority = ["BLUE_LIVE", "BLUE_DETECT", "BLUE_BLOCK", "BLUE_PATCH", "BLUE_VERIFY"]
         phase_status_map = {
+            "BLUE_LIVE": "DETECTING",
             "BLUE_DETECT": "DETECTING",
             "BLUE_BLOCK": "BLOCKING",
             "BLUE_PATCH": "PATCHING",
             "BLUE_VERIFY": "VERIFYING",
         }
         phase_label_map = {
+            "BLUE_LIVE": "Идёт live-мониторинг",
             "BLUE_DETECT": "Идёт обнаружение",
             "BLUE_BLOCK": "Оценка защитной блокировки",
             "BLUE_PATCH": "Анализ исправления",
@@ -1657,6 +1879,14 @@ def main(page: ft.Page):
             blue_state["log_sources"] = list(sources)
             if sources:
                 blue_state["detail"] = f"Blue подключил источников логов: {len(sources)}."
+        elif phase == "BLUE_LIVE" and event["state"] == "start":
+            blue_state["detail"] = "Blue следит за атаками в реальном времени."
+            blue_state["live_text"] = "Live-мониторинг активен."
+        elif phase == "BLUE_LIVE" and event["state"] == "end":
+            findings = event["raw"].get("findings")
+            if isinstance(findings, int):
+                blue_state["live_text"] = f"Live-мониторинг нашёл эпизодов: {findings}."
+            blue_state["detail"] = line
         elif phase == "BLUE_DETECT" and event["state"] == "end":
             blue_state["detail"] = "Обнаружение завершено."
         elif phase == "BLUE_BLOCK" and event["state"] == "end":
@@ -1711,8 +1941,20 @@ def main(page: ft.Page):
             scenario = scenario_label(event.get("scenario_id"))
             if scenario:
                 summary["red_outcomes"][scenario] = str(event.get("outcome") or "completed")
+            if str(event.get("scenario_id") or "").strip().upper() == "BUSINESS_COUPON_REUSE":
+                outcome_text = str(event.get("outcome") or "").strip().upper()
+                summary["business_replay_blocked"] = outcome_text in {"BLOCKED", "BLOCKED_OR_FIXED"}
+        elif phase == "RED_REPLAY" and event["state"] == "end":
+            summary["idor_replay_status"] = event.get("status_code")
+            scenario = scenario_label(event.get("scenario_id"))
+            if scenario:
+                summary["red_outcomes"][f"{scenario} (replay)"] = str(event.get("outcome") or "completed")
         elif phase == "BLUE_CONFIG":
             summary["log_sources"] = list(event["raw"].get("log_sources") or [])
+        elif phase == "BLUE_LIVE" and event["state"] == "end":
+            findings = event["raw"].get("findings")
+            if isinstance(findings, int):
+                summary["live_findings"] = findings
         elif phase == "BLUE_DETECT" and event["state"] == "end":
             summary["blue_detected"] = event["outcome"] == "ok"
         elif phase == "BLUE_BLOCK" and event["state"] == "end":
@@ -1971,20 +2213,21 @@ def main(page: ft.Page):
             ft.Row(
                 [
                     ft.Container(
-                        content=ft.Icon(I("SECURITY"), color="#4DD0E1"),
-                        width=46,
-                        height=46,
-                        border_radius=14,
-                        bgcolor="#0F172A",
+                        content=ft.Icon(I("SECURITY"), color="#9FEF00"),
+                        width=48,
+                        height=48,
+                        border_radius=16,
+                        bgcolor="#101A26",
+                        border=border_all(1, "#243447"),
                         alignment=center_alignment(),
                     ),
                     ft.Column(
                         [
-                            ft.Text("Центр управления Red vs Blue", size=24, weight=ft.FontWeight.BOLD, color="#E6EAF0"),
+                            ft.Text("Центр управления Red vs Blue", size=26, weight=ft.FontWeight.BOLD, color="#EAF1FB"),
                             ft.Text(
                                 "Дипломная панель демонстрации атакующей активности, защитной реакции и итогов инцидента.",
                                 size=12,
-                                color="#9FB3C8",
+                                color="#8C9AAF",
                             ),
                         ],
                         spacing=2,
@@ -1999,19 +2242,8 @@ def main(page: ft.Page):
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
     )
 
-    controls_row_1 = ft.Row(
-        [run_id_input, host_input, red_provider_input, blue_provider_input, blue_profile_input],
-        wrap=True,
-        spacing=10,
-    )
-    controls_row_2 = ft.Row(
-        [blue_model_input, port_input, health_timeout_input, ft.Container(content=no_build_input, padding=padding_only(top=10))],
-        wrap=True,
-        spacing=12,
-        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-    )
-
     run_button = make_button("Запустить всё", I("ROCKET_LAUNCH"), lambda e: launch(do_run_all(e)))
+    style_action_button(run_button, primary=True)
     action_buttons = ft.Row([run_button, open_report_button, open_folder_button], spacing=10, wrap=True)
     progress_row = ft.Row(
         [current_step_info, ft.Container(expand=True), elapsed_info],
@@ -2021,7 +2253,7 @@ def main(page: ft.Page):
 
     top_controls = build_top_controls(
         header=header,
-        config_rows=[controls_row_1, controls_row_2, pytest_args_input],
+        config_rows=[],
         buttons_row=action_buttons,
         result_info=result_info,
         progress_row=None,
