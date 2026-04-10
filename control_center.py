@@ -488,6 +488,7 @@ def build_activity_panel(
     step_text: ft.Text,
     detail_text: ft.Text,
     feed_view: ft.TextField,
+    feed_title: str = "Live-консоль",
     width: int | None = None,
     expand: bool = False,
 ) -> ft.Container:
@@ -525,7 +526,7 @@ def build_activity_panel(
                 ),
                 step_text,
                 detail_text,
-                ft.Text("Хронология", size=12, weight=ft.FontWeight.W_600, color=accent_color),
+                ft.Text(feed_title, size=12, weight=ft.FontWeight.W_600, color=accent_color),
                 ft.Container(
                     content=feed_view,
                     height=320,
@@ -614,9 +615,43 @@ def build_progress_panel(
 def build_summary_panel(
     *,
     summary_view: ft.TextField,
+    red_summary_view: ft.TextField,
+    blue_summary_view: ft.TextField,
     summary_meta_text: ft.Text,
     copy_summary_button: ft.Control,
 ) -> ft.Container:
+    red_summary_card = ft.Container(
+        col={"xs": 12, "xl": 6},
+        padding=12,
+        border_radius=16,
+        bgcolor="#0F172A",
+        border=border_all(1, "#2B3A4D"),
+        content=ft.Column(
+            [
+                ft.Text("Итог по RED", size=14, weight=ft.FontWeight.W_600, color="#FFAB91"),
+                ft.Text("Что именно пытался сделать Red и чем закончились атаки.", size=11, color="#9FB3C8"),
+                ft.Container(content=red_summary_view, height=210),
+            ],
+            spacing=10,
+        ),
+    )
+
+    blue_summary_card = ft.Container(
+        col={"xs": 12, "xl": 6},
+        padding=12,
+        border_radius=16,
+        bgcolor="#0F172A",
+        border=border_all(1, "#2B3A4D"),
+        content=ft.Column(
+            [
+                ft.Text("Итог по BLUE", size=14, weight=ft.FontWeight.W_600, color="#90CAF9"),
+                ft.Text("Что обнаружил Blue, что заблокировал и что запомнил.", size=11, color="#9FB3C8"),
+                ft.Container(content=blue_summary_view, height=210),
+            ],
+            spacing=10,
+        ),
+    )
+
     return ft.Container(
         padding=16,
         border_radius=18,
@@ -643,13 +678,10 @@ def build_summary_panel(
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
-                ft.Container(
-                    content=summary_view,
-                    height=210,
-                    padding=8,
-                    border_radius=14,
-                    bgcolor="#0B1220",
-                    border=border_all(1, "#1E2A3A"),
+                ft.ResponsiveRow(
+                    [red_summary_card, blue_summary_card],
+                    spacing=12,
+                    run_spacing=12,
                 ),
                 summary_meta_text,
             ],
@@ -1181,6 +1213,8 @@ def main(page: ft.Page):
     blue_view = make_output_field(font_family=None, size=13, bgcolor="#0B1220", border_color="#0B1220")
     system_view = make_output_field(font_family=None, size=13, bgcolor="#0B1220", border_color="#0B1220")
     summary_view = make_output_field(font_family=None, size=14, bgcolor="#0B1220", border_color="#0B1220")
+    red_summary_view = make_output_field(font_family=None, size=14, bgcolor="#0B1220", border_color="#0B1220")
+    blue_summary_view = make_output_field(font_family=None, size=14, bgcolor="#0B1220", border_color="#0B1220")
     console_view = make_output_field(bgcolor="#0B1220", border_color="#0B1220")
     actions_view = make_output_field(bgcolor="#0B1220", border_color="#0B1220")
     debug_body = ft.Container(visible=False)
@@ -1417,6 +1451,8 @@ def main(page: ft.Page):
         result_info.value = ""
         summary_meta_text.value = "Метаданные запуска появятся здесь."
         summary_view.value = ""
+        red_summary_view.value = ""
+        blue_summary_view.value = ""
         set_status("RUNNING", "#4A3B16", text_color="#FFD54F")
         set_red_status("IDLE")
         set_blue_status("IDLE")
@@ -1564,9 +1600,12 @@ def main(page: ft.Page):
 
     def refresh_summary():
         summary = dashboard_state["summary"]
+        red_lines: list[str] = []
+        blue_lines: list[str] = []
         lines: list[str] = []
         if not summary["started"]:
-            lines.append("Панель готова. Запустите сценарий, чтобы увидеть ход инцидента.")
+            red_lines.append("Панель готова. После запуска здесь появится ход атакующих сценариев Red.")
+            blue_lines.append("Панель готова. После запуска здесь появится реакция Blue и защита в реальном времени.")
         else:
             scenario_intro = (
                 f"Сценарий запущен с провайдером Red '{summary['red_provider'] or 'pentagi'}' "
@@ -1576,40 +1615,45 @@ def main(page: ft.Page):
                 scenario_intro += f" с AI-профилем скорости '{summary['blue_profile']}'"
             lines.append(f"{scenario_intro}.")
             lines.append("Запуск начался успешно." if not summary["compose_error"] else "Во время старта возникла инфраструктурная проблема.")
+            red_lines.append(f"Red работает через провайдер: {summary['red_provider'] or 'pentagi'}.")
+            blue_lines.append(f"Blue работает через провайдер: {summary['blue_provider'] or 'ollama'}.")
+            if summary["blue_profile"]:
+                blue_lines.append(f"AI-профиль Blue: {summary['blue_profile']}.")
 
             if summary["compose_ready"]:
                 healthy_services = ", ".join(summary["health_ok"]) if summary["health_ok"] else "все настроенные сервисы"
                 lines.append(f"Ключевые сервисы успешно прошли health-check: {healthy_services}.")
+                blue_lines.append(f"Blue получил рабочие сервисы после health-check: {healthy_services}.")
 
             if summary["red_scenarios"]:
-                lines.append(f"Red инициировал следующие сценарии: {', '.join(summary['red_scenarios'])}.")
+                red_lines.append(f"Red инициировал следующие сценарии: {', '.join(summary['red_scenarios'])}.")
 
             if summary["red_outcomes"]:
                 outcome_parts = [f"{name} -> {value.replace('_', ' ').lower()}" for name, value in summary["red_outcomes"].items()]
-                lines.append(f"Результаты Red: {'; '.join(outcome_parts)}.")
+                red_lines.append(f"Результаты Red: {'; '.join(outcome_parts)}.")
 
             if summary["log_sources"]:
-                lines.append(f"Blue отслеживал {len(summary['log_sources'])} источник(ов) логов по сервисам.")
+                blue_lines.append(f"Blue отслеживал {len(summary['log_sources'])} источник(ов) логов по сервисам.")
 
             if isinstance(summary["live_findings"], int):
-                lines.append(f"Blue в live-режиме зафиксировал {summary['live_findings']} подозрительных эпизода(ов) ещё во время атаки.")
+                blue_lines.append(f"Blue в live-режиме зафиксировал {summary['live_findings']} подозрительных эпизода(ов) ещё во время атаки.")
 
             if summary["blue_detected"]:
                 if isinstance(summary["findings_count"], int):
-                    lines.append(f"Blue обнаружил подозрительную активность и зафиксировал {summary['findings_count']} находки(ок).")
+                    blue_lines.append(f"Blue обнаружил подозрительную активность и зафиксировал {summary['findings_count']} находки(ок).")
                 else:
-                    lines.append("Blue обнаружил подозрительную активность по сервисным логам.")
+                    blue_lines.append("Blue обнаружил подозрительную активность по сервисным логам.")
 
             block_count = summary["block_count"]
             if isinstance(block_count, int):
                 if block_count > 0:
-                    lines.append(f"Blue применил {block_count} адресных защитных блокировок(ки).")
+                    blue_lines.append(f"Blue применил {block_count} адресных защитных блокировок(ки).")
                 else:
-                    lines.append("Blue завершил анализ реакции без добавления новой блокировки.")
+                    blue_lines.append("Blue завершил анализ реакции без добавления новой блокировки.")
 
             inline_blocked_count = summary["inline_blocked_count"]
             if isinstance(inline_blocked_count, int) and inline_blocked_count > 0:
-                lines.append(f"Inline-защита остановила {inline_blocked_count} атакующих запросов ещё до выдачи данных.")
+                blue_lines.append(f"Inline-защита остановила {inline_blocked_count} атакующих запросов ещё до выдачи данных.")
 
             memory_count = summary["memory_count"]
             memory_hits = summary["memory_hits"]
@@ -1617,52 +1661,56 @@ def main(page: ft.Page):
                 memory_line = f"Blue сохранил в память {memory_count} сигнатур(ы) инцидентов"
                 if isinstance(memory_hits, int):
                     memory_line += f", из них повторно замеченных: {memory_hits}"
-                lines.append(f"{memory_line}.")
+                blue_lines.append(f"{memory_line}.")
 
             idor_replay_status = summary["idor_replay_status"]
             if isinstance(idor_replay_status, int):
                 if idor_replay_status in {403, 429}:
-                    lines.append(f"Replay IDOR был остановлен повторно с кодом HTTP {idor_replay_status}.")
+                    red_lines.append(f"Replay IDOR был остановлен повторно с кодом HTTP {idor_replay_status}.")
+                    blue_lines.append(f"Blue узнал повторный IDOR и остановил его кодом HTTP {idor_replay_status}.")
                 else:
-                    lines.append(f"Replay IDOR завершился кодом HTTP {idor_replay_status}.")
+                    red_lines.append(f"Replay IDOR завершился кодом HTTP {idor_replay_status}.")
 
             business_replay_blocked = summary["business_replay_blocked"]
             if business_replay_blocked is True:
-                lines.append("Повторное злоупотребление купоном было заблокировано до повторного применения скидки.")
+                red_lines.append("Повторное злоупотребление купоном было заблокировано до повторного применения скидки.")
+                blue_lines.append("Blue распознал повторное злоупотребление купоном и остановил его заранее.")
             elif business_replay_blocked is False:
-                lines.append("Повторное злоупотребление купоном не было заблокировано.")
+                red_lines.append("Повторное злоупотребление купоном не было заблокировано.")
 
             patch_outcome = str(summary["patch_outcome"] or "").strip().lower()
             if patch_outcome == "noop":
-                lines.append("Blue оценил исправление и решил, что для этого запуска патч не требуется.")
+                blue_lines.append("Blue оценил исправление и решил, что для этого запуска патч не требуется.")
             elif patch_outcome in {"pass", "ok", "applied"}:
-                lines.append("Blue успешно сгенерировал или применил исправление.")
+                blue_lines.append("Blue успешно сгенерировал или применил исправление.")
             elif patch_outcome:
-                lines.append(f"Этап исправления Blue завершился с результатом: {patch_outcome}.")
+                blue_lines.append(f"Этап исправления Blue завершился с результатом: {patch_outcome}.")
 
             verify_outcome = str(summary["verify_outcome"] or "").strip().lower()
             if verify_outcome in {"pass", "ok", "success"}:
-                lines.append("Проверка пройдена: уязвимое поведение больше не воспроизводится.")
+                blue_lines.append("Проверка пройдена: уязвимое поведение больше не воспроизводится.")
             elif verify_outcome == "not_required":
-                lines.append("Проверка не потребовалась, потому что исправление не применялось.")
+                blue_lines.append("Проверка не потребовалась, потому что исправление не применялось.")
             elif verify_outcome:
-                lines.append(f"Проверка завершилась с результатом: {verify_outcome}.")
+                blue_lines.append(f"Проверка завершилась с результатом: {verify_outcome}.")
 
             tests_outcome = str(summary["tests_outcome"] or "").strip().lower()
             if tests_outcome == "pass":
-                lines.append("Регрессионные тесты прошли успешно.")
+                blue_lines.append("Регрессионные тесты прошли успешно.")
             elif tests_outcome == "fail":
-                lines.append("Регрессионные тесты завершились ошибкой.")
+                blue_lines.append("Регрессионные тесты завершились ошибкой.")
 
             if summary["ai_provider_used"]:
                 ai_line = f"AI-бэкенд Blue: {summary['ai_provider_used']}"
                 if summary["ai_model"]:
                     ai_line += f" ({summary['ai_model']})"
-                lines.append(f"{ai_line}.")
+                blue_lines.append(f"{ai_line}.")
 
             final_status = str(summary["final_status"] or "").strip()
             if final_status:
                 lines.append(f"Итоговый статус: {final_status}.")
+                red_lines.append(f"Итог Red в этом запуске: {final_status}.")
+                blue_lines.append(f"Итог Blue в этом запуске: {final_status}.")
 
             if summary["report_path"]:
                 lines.append(f"Отчёт доступен по пути: {summary['report_path']}")
@@ -1671,7 +1719,12 @@ def main(page: ft.Page):
             if diagnostics_path and final_status == "FAIL":
                 lines.append(f"Диагностика доступна по пути: {diagnostics_path}")
 
-        summary_view.value = "\n".join(f"- {line}" for line in lines)
+        summary_view.value = (
+            "RED:\n" + "\n".join(f"- {line}" for line in red_lines)
+            + "\n\nBLUE:\n" + "\n".join(f"- {line}" for line in blue_lines)
+        )
+        red_summary_view.value = "\n".join(f"- {line}" for line in red_lines)
+        blue_summary_view.value = "\n".join(f"- {line}" for line in blue_lines)
 
         meta_parts = []
         if state.get("run_id"):
@@ -2261,25 +2314,27 @@ def main(page: ft.Page):
 
     red_panel = build_activity_panel(
         title="Активность RED",
-        subtitle="Хронология действий атакующей стороны и сценариев.",
+        subtitle="Live-лента атакующей стороны: где проходит атака и какой у неё результат.",
         icon_name="WARNING_AMBER",
         accent_color="#FF8A65",
         status_badge=red_badge,
         step_text=red_step_text,
         detail_text=red_detail_text,
         feed_view=red_view,
+        feed_title="Live-консоль RED",
         width=None,
         expand=True,
     )
     blue_panel = build_activity_panel(
         title="Реакция BLUE",
-        subtitle="Обнаружение, защита, исправление и проверка.",
+        subtitle="Live-лента защиты: детект, inline-блокировка, память и replay-защита.",
         icon_name="VERIFIED_USER",
         accent_color="#64B5F6",
         status_badge=blue_badge,
         step_text=blue_step_text,
         detail_text=blue_detail_text,
         feed_view=blue_view,
+        feed_title="Live-консоль BLUE",
         width=None,
         expand=True,
     )
@@ -2296,6 +2351,8 @@ def main(page: ft.Page):
     )
     summary_panel = build_summary_panel(
         summary_view=summary_view,
+        red_summary_view=red_summary_view,
+        blue_summary_view=blue_summary_view,
         summary_meta_text=summary_meta_text,
         copy_summary_button=copy_summary_button,
     )
