@@ -1,6 +1,8 @@
 ﻿from __future__ import annotations
+import asyncio
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -48,7 +50,7 @@ def read_json(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception:
         return {}
     return payload if isinstance(payload, dict) else {}
@@ -56,7 +58,7 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         if not line.strip():
             continue
         try:
@@ -150,7 +152,7 @@ def main(page: ft.Page):
         page.padding = 18
     except Exception:
         pass
-    ui_lock = threading.Lock()
+    ui_lock = threading.RLock()
     sites = load_sites()
     default_provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower() or "ollama"
     default_model = os.getenv("GROQ_MODEL" if default_provider == "groq" else "OLLAMA_MODEL", "")
@@ -177,10 +179,13 @@ def main(page: ft.Page):
         "rounds_finished": 0,
         "winner": "",
         "access_index": 0,
+        "seen_turn_keys": set(),
         "red": {},
         "blue": {},
         "error": "",
     }
+    ui_refs: dict[str, Any] = {}
+    event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
     def reset_agents() -> None:
         state["timeline"] = []
         state["console"] = []
@@ -189,6 +194,7 @@ def main(page: ft.Page):
         state["rounds_finished"] = 0
         state["winner"] = ""
         state["access_index"] = 0
+        state["seen_turn_keys"] = set()
         state["red"] = {
             "turn": 0,
             "last_tool": "—",
@@ -392,8 +398,11 @@ def main(page: ft.Page):
     def build_battle_screen() -> ft.Control:
         red_state = state["red"]
         blue_state = state["blue"]
+        timer_text = ft.Text(f"⏱ {state['elapsed']}", size=18, color=SELECTED)
+        ui_refs["timer_text"] = timer_text
         timeline_view = ft.ListView(expand=True, spacing=8, auto_scroll=True)
         timeline_view.controls.extend(timeline_row(item) for item in state["timeline"][-120:])
+        ui_refs["timeline_view"] = timeline_view
         red_fields = [
             ("Turn", f"{red_state['turn']}/15"),
             ("Последнее действие", str(red_state["last_tool"])),
@@ -422,7 +431,7 @@ def main(page: ft.Page):
                     [
                         ft.Text("⚡ Автономный бой", size=26, weight=ft.FontWeight.BOLD, color=TEXT),
                         ft.Container(expand=True),
-                        ft.Text(f"⏱ {state['elapsed']}", size=18, color=SELECTED),
+                        timer_text,
                     ],
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
@@ -590,6 +599,11 @@ def main(page: ft.Page):
         if state["running"]:
             return
         reset_agents()
+        while True:
+            try:
+                event_queue.get_nowait()
+            except queue.Empty:
+                break
         state["screen"] = "battle"
         state["running"] = True
         state["terminating"] = False
@@ -602,6 +616,7 @@ def main(page: ft.Page):
         state["events_path"] = Path(state["run_dir"]) / "events.jsonl"
         Path(state["run_dir"]).mkdir(parents=True, exist_ok=True)
         render()
+        page.run_task(ui_updater)
         threading.Thread(target=tail_events, daemon=True).start()
         threading.Thread(target=run_subprocess, args=(all_sites,), daemon=True).start()
         threading.Thread(target=timer_loop, daemon=True).start()
@@ -648,30 +663,64 @@ def main(page: ft.Page):
                 for line in process.stdout:
                     text = line.strip()
                     if text:
-                        state["console"].append(text)
+                        event_queue.put({"type": "console", "text": text})
                         print(text, flush=True)
             return_code = process.wait()
-            if return_code != 0 and not state["terminating"]:
-                state["error"] = f"Процесс завершился с ошибкой: code={return_code}"
+            event_queue.put({"type": "process_done", "return_code": return_code})
         except Exception as exc:
-            state["error"] = f"Ошибка запуска: {exc}"
-        finally:
-            state["running"] = False
-            time.sleep(0.4)
-            load_artifacts()
-            if state["screen"] == "battle" and not state["round_completed"]:
-                state["screen"] = "results"
-                render()
+            event_queue.put({"type": "process_done", "return_code": 1, "error": f"Ошибка запуска: {exc}"})
+    def artifact_dirs() -> list[tuple[str, Path]]:
+        if state["is_tournament"]:
+            return [(site["id"], LOGS_DIR / f"run_{state['run_id']}_{site['id']}") for site in sites]
+        site_id = str(state.get("current_site") or state["selected_site"])
+        return [(site_id, Path(state["run_dir"]) if state.get("run_dir") else LOGS_DIR)]
+    def row_result(row: dict[str, Any]) -> str:
+        result = row.get("executor_result")
+        if not isinstance(result, dict):
+            result = {"error": row.get("error") or "pending"}
+        return json.dumps(result, ensure_ascii=False, sort_keys=True)
+    def poll_live_artifacts(offsets: dict[str, int]) -> bool:
+        changed = False
+        for site_id, base_dir in artifact_dirs():
+            for agent, filename in (("red", "red_actions.jsonl"), ("blue", "blue_tool_calls.jsonl")):
+                path = base_dir / filename
+                rows = read_jsonl(path)
+                key = str(path)
+                start = offsets.get(key, 0)
+                if len(rows) <= start:
+                    continue
+                offsets[key] = len(rows)
+                for row in rows[start:]:
+                    tool_call = row.get("parsed_tool_call") if isinstance(row.get("parsed_tool_call"), dict) else {}
+                    turn = int(row.get("turn") or 0)
+                    tool = str(tool_call.get("tool") or ("fatal_error" if row.get("error") else "unknown"))
+                    event_queue.put(
+                        {
+                            "type": "turn",
+                            "agent": agent,
+                            "payload": {"ts": row.get("timestamp") or datetime.now().isoformat()},
+                            "fields": {
+                                "site": site_id,
+                                "turn": str(turn),
+                                "tool": tool,
+                                "result": row_result(row),
+                            },
+                        }
+                    )
+                    changed = True
+        return changed
     def tail_events() -> None:
         events_path = Path(state["events_path"])
         pos = 0
-        while state["running"] or state["screen"] == "battle":
+        live_offsets: dict[str, int] = {}
+        while state["running"] or (state["screen"] == "battle" and not state["round_completed"]):
+            poll_live_artifacts(live_offsets)
             if events_path.exists():
                 try:
                     size = events_path.stat().st_size
                     if size < pos:
                         pos = 0
-                    with events_path.open("r", encoding="utf-8") as handle:
+                    with events_path.open("r", encoding="utf-8-sig") as handle:
                         handle.seek(pos)
                         lines = handle.readlines()
                         pos = handle.tell()
@@ -681,20 +730,72 @@ def main(page: ft.Page):
                         except Exception:
                             continue
                         if isinstance(payload, dict):
-                            handle_event(payload)
+                            event_queue.put({"type": "event", "payload": payload})
                 except Exception as exc:
-                    state["error"] = f"Ошибка чтения событий: {exc}"
+                    event_queue.put({"type": "error", "message": f"Ошибка чтения событий: {exc}"})
             if not state["running"] and state["screen"] != "battle":
                 break
-            time.sleep(0.25)
+            time.sleep(0.5)
     def timer_loop() -> None:
         while state["running"]:
             started = float(state.get("start_time") or time.time())
             elapsed = max(0, int(time.time() - started))
-            state["elapsed"] = f"{elapsed // 60}:{elapsed % 60:02d}"
-            if state["screen"] == "battle":
-                render()
+            event_queue.put({"type": "tick", "elapsed": elapsed})
             time.sleep(1)
+    async def ui_updater() -> None:
+        while state["running"] or not event_queue.empty() or (state["screen"] == "battle" and not state["round_completed"]):
+            while True:
+                try:
+                    message = event_queue.get_nowait()
+                except queue.Empty:
+                    break
+                process_ui_message(message)
+            page.update()
+            if not state["running"] and event_queue.empty() and state["round_completed"]:
+                break
+            await asyncio.sleep(0.5)
+    def process_ui_message(message: dict[str, Any]) -> None:
+        kind = str(message.get("type") or "")
+        if kind == "tick":
+            elapsed = int(message.get("elapsed") or 0)
+            state["elapsed"] = f"{elapsed // 60}:{elapsed % 60:02d}"
+            timer_text = ui_refs.get("timer_text")
+            if timer_text is not None:
+                timer_text.value = f"⏱ {state['elapsed']}"
+            return
+        if kind == "turn":
+            fields = message.get("fields") if isinstance(message.get("fields"), dict) else {}
+            payload = message.get("payload") if isinstance(message.get("payload"), dict) else {}
+            apply_turn(str(message.get("agent") or ""), payload, fields)
+            render()
+            return
+        if kind == "event":
+            payload = message.get("payload") if isinstance(message.get("payload"), dict) else {}
+            handle_event(payload)
+            return
+        if kind == "console":
+            state["console"].append(str(message.get("text") or ""))
+            return
+        if kind == "error":
+            state["error"] = str(message.get("message") or "Ошибка")
+            render()
+            return
+        if kind == "process_done":
+            finish_process(int(message.get("return_code") or 0), str(message.get("error") or ""))
+    def finish_process(return_code: int, error: str = "") -> None:
+        if return_code != 0 and not state["terminating"]:
+            state["error"] = error or f"Процесс завершился с ошибкой: code={return_code}"
+        state["running"] = False
+        load_artifacts()
+        if state["screen"] == "battle" and not state["round_completed"]:
+            if state["is_tournament"]:
+                red_wins = sum(1 for item in state["site_rounds"].values() if item.get("red_success"))
+                blue_wins = len(state["site_rounds"]) - red_wins
+                state["winner"] = "red" if red_wins > blue_wins else "blue"
+            else:
+                state["winner"] = "red" if state["red"].get("success") else "blue"
+            state["round_completed"] = True
+        render()
     def handle_event(payload: dict[str, Any]) -> None:
         event = str(payload.get("event") or "").strip().upper()
         detail = str(payload.get("detail") or "")
@@ -769,6 +870,12 @@ def main(page: ft.Page):
         turn = int(fields.get("turn") or 0)
         tool = fields.get("tool") or "unknown"
         result = fields.get("result") or ""
+        site_for_turn = str(fields.get("site") or state.get("current_site") or state["selected_site"])
+        dedupe_key = (site_for_turn, agent, turn)
+        if turn and dedupe_key in state["seen_turn_keys"]:
+            return
+        if turn:
+            state["seen_turn_keys"].add(dedupe_key)
         display_result = compact_turn_result(tool, result)
         agent_state = state["red"] if agent == "red" else state["blue"]
         agent_state["turn"] = max(int(agent_state.get("turn") or 0), turn)
@@ -783,8 +890,7 @@ def main(page: ft.Page):
             lowered = result.lower()
             if tool == "block":
                 agent_state["blocks"] += 1
-                site = str(state.get("current_site") or state["selected_site"])
-                site_data = state["site_rounds"].setdefault(site, {})
+                site_data = state["site_rounds"].setdefault(site_for_turn, {})
                 site_data["block_turn"] = site_data.get("block_turn") or turn
             if tool == "note_pattern":
                 agent_state["patterns"] += 1
