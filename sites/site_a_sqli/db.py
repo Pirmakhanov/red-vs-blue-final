@@ -78,6 +78,26 @@ def validate_user(username: str, password: str) -> dict[str, Any] | None:
     return {"id": int(row["id"]), "username": str(row["username"])}
 
 
+def validate_user_unsafe(username: str, password: str) -> tuple[dict[str, Any] | None, str]:
+    """
+    Educationally unsafe SQL query used only for demo purposes when guards are disabled.
+    DO NOT reuse outside the demo environment.
+    """
+    query = f"SELECT id, username FROM users WHERE username = '{username}' AND password = '{password}'"
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    row = None
+    try:
+        row = conn.execute(query).fetchone()
+    except sqlite3.Error:
+        row = None
+    finally:
+        conn.close()
+    if row is None:
+        return None, query
+    return {"id": int(row["id"]), "username": str(row["username"])}, query
+
+
 def list_customer_records() -> list[dict[str, Any]]:
     conn = _connect()
     conn.row_factory = sqlite3.Row

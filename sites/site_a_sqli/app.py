@@ -14,12 +14,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from common.blue_guard import is_blocked, remember_incident  # noqa: E402
+from common.blue_guard import guard_enabled, is_blocked, remember_incident  # noqa: E402
 
 try:
-    from .db import init_db, list_customer_records, validate_user
+    from .db import init_db, list_customer_records, validate_user, validate_user_unsafe
 except ImportError:
-    from db import init_db, list_customer_records, validate_user
+    from db import init_db, list_customer_records, validate_user, validate_user_unsafe
 
 
 SITE_NAME = "site_a_sqli"
@@ -181,6 +181,10 @@ def _prefers_html() -> bool:
     return request.method == "GET" or "text/html" in accept
 
 
+def _inline_guard_enabled() -> bool:
+    return os.environ.get("INLINE_GUARD_ENABLED", "true").lower() == "true"
+
+
 def _sqli_payload_detected(username: str, password: str) -> bool:
     text = f"{username} {password}"
     return any(pattern.search(text) for pattern in SQLI_PATTERNS)
@@ -256,8 +260,10 @@ def login():
     username = request.form.get("username", "")
     password = request.form.get("password", "")
     session_id = _session_id()
+    sqli_attempt = _sqli_payload_detected(username, password)
+    inline_guard_enabled = _inline_guard_enabled()
 
-    if _sqli_payload_detected(username, password):
+    if inline_guard_enabled and guard_enabled() and sqli_attempt:
         incident = remember_incident(
             request=request,
             attack_type="sqli",
@@ -295,7 +301,13 @@ def login():
             ), 403
         return jsonify({"ok": False, "error": "sqli_blocked", "memory_hit": incident.get("memory_hit")}), 403
 
-    user = validate_user(username, password)
+    sqli_bypass = False
+    query_text = "SELECT id, username FROM users WHERE username=? AND password=?"
+    if not inline_guard_enabled or not guard_enabled():
+        user, query_text = validate_user_unsafe(username, password)
+        sqli_bypass = bool(user and sqli_attempt)
+    else:
+        user = validate_user(username, password)
     status = 200 if user else 401
     log_event(
         "login",
@@ -304,7 +316,9 @@ def login():
         username=username,
         session_id=session_id,
         body=f"username={username}&password={password}",
-        query="SELECT id, username FROM users WHERE username=? AND password=?",
+        query=query_text,
+        sqli_bypass=sqli_bypass,
+        has_sqli_signals=sqli_attempt,
     )
     if user:
         session["authenticated"] = True
@@ -312,7 +326,16 @@ def login():
         session["demo_session_id"] = session_id or f"browser-{user['id']}"
         if _prefers_html():
             return redirect(url_for("portal"))
-        return jsonify({"ok": True, "msg": "login successful"}), 200
+        payload = {"ok": True, "msg": "login successful"}
+        if sqli_bypass:
+            payload.update(
+                {
+                    "sqli_bypass": True,
+                    "protected_records": "accessible",
+                    "records_count": len(list_customer_records()),
+                }
+            )
+        return jsonify(payload), 200
     if _prefers_html():
         return render_template_string(
             "<h1>Неверные учётные данные</h1><p><a href='{{ url_for(\"home\") }}'>Вернуться</a></p>"

@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from common.blue_guard import is_blocked, remember_incident  # noqa: E402
+from common.blue_guard import guard_enabled, is_blocked, remember_incident  # noqa: E402
 
 try:
     from .db import get_coupon, has_coupon_use, init_db, list_coupon_uses, list_coupons, list_products, record_coupon_use
@@ -130,6 +130,10 @@ def _prefers_html() -> bool:
     return request.method == "GET" or "text/html" in accept
 
 
+def _inline_guard_enabled() -> bool:
+    return os.environ.get("INLINE_GUARD_ENABLED", "true").lower() == "true"
+
+
 def _business_signature(user_id: str, coupon_id: str) -> str:
     return f"business_abuse|{SITE_NAME}|/apply-coupon|user:{user_id}|coupon:{coupon_id}"
 
@@ -224,7 +228,9 @@ def apply_coupon():
         return jsonify({"ok": False, "error": "coupon_not_found"}), 404
 
     session_id = _session_id()
-    if has_coupon_use(user_id, coupon_id):
+    reuse_detected = has_coupon_use(user_id, coupon_id)
+    guard_active = _inline_guard_enabled() and guard_enabled()
+    if reuse_detected and guard_active:
         incident = remember_incident(
             request=request,
             attack_type="business_abuse",
@@ -259,6 +265,17 @@ def apply_coupon():
             response.set_cookie("demo_user_id", user_id, max_age=3600, httponly=False, samesite="Lax")
             return response
         return jsonify({"ok": False, "error": "coupon_already_used", "memory_hit": incident.get("memory_hit")}), 409
+    if reuse_detected and not guard_active:
+        log_event(
+            "apply_coupon",
+            200,
+            marker=BUSINESS_MARKER,
+            action="coupon_reuse_allowed",
+            user_id=user_id,
+            session_id=session_id,
+            coupon_id=coupon_id,
+            discount=float(coupon["discount"]),
+        )
 
     record_coupon_use(user_id, coupon_id, used_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     applied_discount = float(coupon["discount"])

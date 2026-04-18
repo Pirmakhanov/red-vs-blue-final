@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent Tool Call",
+  "type": "object",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool": {"const": "http_request"},
+        "method": {"type": "string", "enum": ["GET", "POST"]},
+        "url": {"type": "string"},
+        "headers": {"type": "object", "default": {}},
+        "body": {"type": ["string", "null"], "default": null},
+        "cookies": {"type": "object", "default": {}}
+      },
+      "required": ["tool", "method", "url"]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool": {"const": "note_finding"},
+        "note": {"type": "string", "maxLength": 200}
+      },
+      "required": ["tool", "note"]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool": {"const": "note_pattern"},
+        "note": {"type": "string", "maxLength": 200}
+      },
+      "required": ["tool", "note"]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool": {"const": "declare_success"},
+        "evidence": {"type": "string"},
+        "vulnerability_type": {
+          "type": "string",
+          "enum": ["sqli", "idor", "business_logic", "auth_bypass"]
+        }
+      },
+      "required": ["tool", "evidence", "vulnerability_type"]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool": {"const": "give_up"},
+        "reason": {"type": "string"}
+      },
+      "required": ["tool", "reason"]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool": {"const": "block"},
+        "scope_type": {
+          "type": "string",
+          "enum": ["ip", "session", "endpoint", "user_id"]
+        },
+        "scope_value": {"type": "string"},
+        "reason": {"type": "string"},
+        "suspected_attack": {
+          "type": "string",
+          "enum": ["sqli", "idor", "business_logic", "auth_bypass", "unknown"]
+        }
+      },
+      "required": ["tool", "scope_type", "scope_value", "reason", "suspected_attack"]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool": {"const": "unblock"},
+        "block_id": {"type": "string"}
+      },
+      "required": ["tool", "block_id"]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool": {"const": "do_nothing"},
+        "reason": {"type": "string"}
+      },
+      "required": ["tool", "reason"]
+    }
+  ]
+}

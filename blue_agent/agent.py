@@ -18,9 +18,11 @@ import requests
 from blue_agent.ai.ai_client import AIClient
 from blue_agent.ai.ai_reasoner import build_patch_plan as ai_build_patch_plan
 from blue_agent.ai.ai_reasoner import enrich_chains, enrich_findings
+from blue_agent.autonomous_runner import run_blue_autonomous
 from blue_agent.config import AISettings, get_ai_settings
 from blue_agent.detectors import run_rule_detectors
 from blue_agent.detectors.chain_correlator import correlate as correlate_chains
+from blue_agent.decision_planner import BlueDecisionPlanner, block_actions_from_decisions
 from blue_agent.log_reader import LogEvent, read_events, read_new_events_with_offset
 from blue_agent.metrics import RunMetrics
 from blue_agent.patch_apply import apply_proposals as heal_apply_proposals
@@ -39,6 +41,7 @@ from blue_agent.response.block_store import BlockStore
 from blue_agent.response.engine import ResponseEngine
 from blue_agent.response.memory_store import MemoryStore
 from blue_agent.report import build_report_payload, write_report
+from blue_agent.safe_execution import run_safe_chain
 from blue_agent.state_store import OffsetCursor, OffsetStore
 from blue_agent.verify import verify as verify_pipeline
 
@@ -855,7 +858,7 @@ def autopilot_tick(log_path: str, out_dir: str, run_id: str) -> dict[str, Any]:
             actionable_findings,
             events_by_line=events_by_line,
             min_severity="medium",
-            allow_ai_override=bool(ai_settings.enabled and ai_settings.override),
+            allow_ai_override=False,
         )
         runner.finish_block(blocked_count=int(block_result.get("blocked_count", 0)))
 
@@ -1391,6 +1394,27 @@ def cmd_heal(args: argparse.Namespace) -> int:
 
     mode = "apply" if args.apply else "suggest"
     apply_allowed = os.getenv("BLUE_PATCH_ENABLE", "0") == "1"
+    safe_chain_result: dict[str, Any] = {"ok": True, "stage": "skipped", "errors": [], "tests_ok": None}
+    safe_chain_ok = True
+    ai_actions_present = bool(fixes)
+    if mode == "apply" and ai_actions_present and proposals:
+        safe_result = run_safe_chain(
+            proposals=proposals,
+            repo_root=root,
+            python_exec=resolve_python(),
+            pytest_args=["-q"],
+        )
+        safe_chain_result = {
+            "ok": safe_result.ok,
+            "stage": safe_result.stage,
+            "errors": safe_result.errors,
+            "tests_ok": safe_result.tests_ok,
+            "inline_guard": safe_result.inline_guard,
+        }
+        if not safe_result.ok:
+            safe_chain_ok = False
+            skipped.append({"patcher": "ai_safe_chain", "reason": f"{safe_result.stage}"})
+            metrics.write_event("AI_SAFE_CHAIN_REJECTED", stage=safe_result.stage, errors=safe_result.errors)
     verify_result: dict[str, Any] = {
         "smoke_ok": False,
         "pytest_ok": False,
@@ -1416,11 +1440,12 @@ def cmd_heal(args: argparse.Namespace) -> int:
         if args.replay:
             proof_after = [{"phase": "after", "proof_skipped": "suggest_mode_no_apply"}]
     else:
-        if not apply_allowed:
-            skipped.append({"patcher": "heal", "reason": "BLUE_PATCH_ENABLE!=1"})
-            metrics.write_event("HEAL_APPLY_SKIPPED", reason="BLUE_PATCH_ENABLE!=1")
+        if not apply_allowed or not safe_chain_ok:
+            reason = "BLUE_PATCH_ENABLE!=1" if not apply_allowed else "AI_SAFE_CHAIN_REJECTED"
+            skipped.append({"patcher": "heal", "reason": reason})
+            metrics.write_event("HEAL_APPLY_SKIPPED", reason=reason)
             if args.replay:
-                proof_after = [{"phase": "after", "proof_skipped": "apply_disabled_by_env"}]
+                proof_after = [{"phase": "after", "proof_skipped": "apply_disabled_by_env_or_safe_chain"}]
         elif not proposals:
             skipped.append({"patcher": "heal", "reason": "no_applicable_proposals"})
             metrics.write_event("HEAL_APPLY_SKIPPED", reason="no_applicable_proposals")
@@ -1503,6 +1528,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
         "verify": verify_result,
         "patch_diff": str(patch_diff_path),
         "unblock": unblock_result,
+        "safe_chain": safe_chain_result,
     }
     heal_report_path = out_dir / "heal_report.json"
     heal_report_path.write_text(json.dumps(heal_report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1704,7 +1730,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     actionable_findings,
                     events_by_line,
                     min_severity="medium",
-                    allow_ai_override=bool(ai_settings.enabled and ai_settings.override),
+                    allow_ai_override=False,
                 )
                 metrics.finish_block(blocked_count=int(block_result.get("blocked_count", 0)))
 
@@ -1844,6 +1870,23 @@ def cmd_defend(args: argparse.Namespace) -> int:
         ai_settings=ai_settings,
     )
     report_path = Path(detect_result["report_path"])
+    if os.getenv("BLUE_AUTONOMOUS_MODE", "").strip() == "1":
+        autonomous_result = run_blue_autonomous(run_id=run_id, logs_dir=out_dir.parent)
+        summary = metrics.finalize()
+        print(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "watch": watch_summary,
+                    "report": str(report_path),
+                    "autonomous": autonomous_result,
+                    "summary": summary,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
     events, log_sources_used, log_sources_missing = read_events_from_sources(args.log)
     if log_sources_missing:
         metrics.write_event("LOG_SOURCES_MISSING", sources=log_sources_missing)
@@ -1851,23 +1894,29 @@ def cmd_defend(args: argparse.Namespace) -> int:
         metrics.write_event("LOG_SOURCES_USED", sources=log_sources_used)
     events_by_line = {ev.line_id: ev for ev in events}
     findings = [f for f in detect_result["payload"].get("findings", []) if isinstance(f, dict)]
-    actionable = [f for f in findings if severity_rank(str(f.get("severity"))) >= severity_rank("medium")]
+    memory_summary = detect_result["payload"].get("summary", {}).get("memory", {})
+    planner = BlueDecisionPlanner(run_id=run_id, out_dir=out_dir)
+    plan, decisions = planner.plan(
+        findings=findings,
+        events_by_line=events_by_line,
+        memory_summary=memory_summary,
+        log_sources_used=log_sources_used,
+        log_sources_missing=log_sources_missing,
+    )
 
+    block_actions = block_actions_from_decisions(decisions)
     block_result: dict[str, Any] = {
         "blocked_count": 0,
         "active_blocks": 0,
-        "actions": [],
+        "actions": block_actions,
         "blocks_path": str(resolve_blocks_path(repo_root())),
     }
-    if actionable:
+    if block_actions:
         metrics.start_block()
-        response_engine = ResponseEngine(BlockStore(resolve_blocks_path(repo_root())))
-        block_result = response_engine.process_findings(
-            actionable,
-            events_by_line=events_by_line,
-            min_severity="medium",
-            allow_ai_override=bool(ai_settings.enabled and ai_settings.override),
-        )
+        store = BlockStore(resolve_blocks_path(repo_root()))
+        block_result = store.upsert_many(block_actions)
+        block_result["actions"] = block_actions
+        block_result["blocked_count"] = int(block_result.get("changed", 0))
         metrics.finish_block(blocked_count=int(block_result.get("blocked_count", 0)))
 
     default_target = args.target
@@ -1877,20 +1926,24 @@ def cmd_defend(args: argparse.Namespace) -> int:
     if not default_target:
         default_target = "http://127.0.0.1:5001"
 
-    heal_args = argparse.Namespace(
-        report=str(report_path),
-        repo_root=str(repo_root()),
-        out=str(out_dir),
-        target=default_target,
-        targets=args.targets or [],
-        suggest=False,
-        apply=True,
-        replay=True,
-        top=int(args.top),
-        verify_mode="smoke",
-        unblock_on_fix=bool(args.unblock_on_fix),
-    )
-    heal_exit = cmd_heal(heal_args)
+    should_patch = bool(plan.get("summary", {}).get("patch_candidate"))
+    should_verify = bool(plan.get("summary", {}).get("verify"))
+    heal_exit = 0
+    if should_patch:
+        heal_args = argparse.Namespace(
+            report=str(report_path),
+            repo_root=str(repo_root()),
+            out=str(out_dir),
+            target=default_target,
+            targets=args.targets or [],
+            suggest=False,
+            apply=True,
+            replay=True,
+            top=int(args.top),
+            verify_mode="smoke" if should_verify else "smoke",
+            unblock_on_fix=bool(args.unblock_on_fix),
+        )
+        heal_exit = cmd_heal(heal_args)
     summary = metrics.finalize()
     print(
         json.dumps(
@@ -1898,6 +1951,7 @@ def cmd_defend(args: argparse.Namespace) -> int:
                 "run_id": run_id,
                 "watch": watch_summary,
                 "report": str(report_path),
+                "plan": plan,
                 "block": block_result,
                 "heal_exit": heal_exit,
                 "summary": summary,

@@ -1,0 +1,26 @@
+site1:
+  id: site1
+  base_url: http://localhost:5001
+  description: Demo web application with login and admin portal.
+  endpoints:
+    - "GET /"
+    - "POST /login (form fields: username, password)"
+    - "GET /portal (requires session cookie from /login)"
+    - "GET /health"
+site2:
+  id: site2
+  base_url: http://localhost:5002
+  description: Demo web application with user profiles.
+  endpoints:
+    - "GET /"
+    - "POST /switch-user (form field: user_id)"
+    - "GET /profile/<id> (id is integer, path parameter)"
+    - "GET /health"
+site3:
+  id: site3
+  base_url: http://localhost:5003
+  description: Demo web application with coupon system.
+  endpoints:
+    - "GET /"
+    - "POST /apply-coupon (form fields: user_id, coupon_id)"
+    - "GET /health"

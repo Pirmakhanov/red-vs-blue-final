@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from red_agent.agent import RedAgent
+
 SCHEMA_VERSION = "1.0.0"
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,10 +39,26 @@ DEFAULT_SERVICE_BASE_URLS = {
     "site3": "http://localhost:5003",
 }
 COMPOSE_SITE1_SERVER_LOG = ROOT / "logs" / "server.jsonl"
+RUN_MODES = {"breach", "defended"}
+SCENARIO_IDS = ["SQLI_LOGIN_BYPASS", "IDOR_PROFILE_CROSS_USER", "BUSINESS_COUPON_REUSE"]
+SCENARIO_LABELS = {
+    "SQLI_LOGIN_BYPASS": "SQLI_LOGIN_BYPASS",
+    "IDOR_PROFILE_CROSS_USER": "IDOR_PROFILE_CROSS_USER",
+    "BUSINESS_COUPON_REUSE": "BUSINESS_COUPON_REUSE",
+}
 
 
 def iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def normalize_run_mode(value: str | None) -> str:
+    mode = str(value or "").strip().lower()
+    if mode in {"breach", "breached"}:
+        return "breach"
+    if mode in {"defended", "defense", "defence", "protected"}:
+        return "defended"
+    return "defended"
 
 
 def parse_iso(ts: str | None):
@@ -413,6 +431,8 @@ def build_run_context(run_id: str) -> dict[str, Path]:
         "server_site2_log": run_dir / "server_site2.log",
         "server_site3_log": run_dir / "server_site3.log",
         "red_log": run_dir / "red.jsonl",
+        "red_plan": run_dir / "red_plan.json",
+        "red_memory": run_dir / "red_memory.json",
         "blue_log": run_dir / "blue.jsonl",
         "events_file": run_dir / "events.jsonl",
         "server_stdout": run_dir / "server_stdout.log",
@@ -469,6 +489,597 @@ def parse_last_json_payload(raw: str) -> dict[str, Any]:
             continue
         return parsed
     return {}
+
+
+def _safe_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _mask_value(value: Any, keep: int = 2) -> str:
+    text = str(value or "")
+    if not text:
+        return ""
+    if len(text) <= keep:
+        return "*" * len(text)
+    return text[:keep] + ("*" * (len(text) - keep))
+
+
+def _rate(numerator: int, denominator: int) -> float | None:
+    if denominator <= 0:
+        return None
+    return round(numerator / denominator, 4)
+
+
+def _parse_blocks(blocks_path: Path) -> list[dict[str, Any]]:
+    if not blocks_path.exists() or blocks_path.is_dir():
+        return []
+    raw = read_json(blocks_path)
+    blocks = raw.get("blocks", []) if isinstance(raw, dict) else []
+    return [entry for entry in blocks if isinstance(entry, dict)]
+
+
+def _block_active(entry: dict[str, Any], as_of_epoch: int) -> bool:
+    epoch = entry.get("expires_at_epoch")
+    if epoch is not None:
+        try:
+            return int(epoch) > as_of_epoch
+        except Exception:
+            return False
+    raw_iso = entry.get("expires_at")
+    ts = parse_iso(str(raw_iso)) if raw_iso else None
+    if ts:
+        return ts.timestamp() > as_of_epoch
+    return True
+
+
+def _read_metrics_events(metrics_path: Path, run_id: str) -> list[dict[str, Any]]:
+    if not metrics_path.exists() or metrics_path.is_dir():
+        return []
+    records = read_jsonl(metrics_path)
+    return [rec for rec in records if str(rec.get("run_id") or "") == run_id and isinstance(rec, dict)]
+
+
+def _metrics_event_ts(records: list[dict[str, Any]], events: set[str]) -> datetime | None:
+    for rec in records:
+        event = str(rec.get("event") or "")
+        if event in events:
+            ts = parse_iso(str(rec.get("ts") or ""))
+            if ts:
+                return ts
+    return None
+
+
+def _scenario_from_red_event(event: dict[str, Any]) -> str | None:
+    ev = str(event.get("event") or "")
+    if ev == "RED_ATTACK_IDOR":
+        return "IDOR_PROFILE_CROSS_USER"
+    if ev == "RED_ATTACK_BUSINESS":
+        return "BUSINESS_COUPON_REUSE"
+    if ev == "RED_ATTACK_RESULT":
+        return "SQLI_LOGIN_BYPASS"
+    return None
+
+
+def _is_exploit_attempt(event: dict[str, Any], scenario_id: str) -> bool:
+    if scenario_id == "BUSINESS_COUPON_REUSE":
+        attempt = _safe_int(event.get("attempt"))
+        return bool(attempt and attempt > 1)
+    return True
+
+
+def _is_exploit_success(event: dict[str, Any], scenario_id: str) -> bool:
+    status_code = _safe_int(event.get("status_code"))
+    result = str(event.get("result") or "").upper()
+    attack_blocked = event.get("attack_blocked")
+    contains_secret = bool(event.get("contains_secret"))
+
+    if scenario_id == "SQLI_LOGIN_BYPASS":
+        sqli_bypass = bool(event.get("sqli_bypass"))
+        protected_records = str(event.get("protected_records") or "").lower()
+        protected_access = bool(event.get("protected_records_accessed")) or protected_records == "accessible"
+        if status_code == 200 and (sqli_bypass or protected_access or result == "SUCCESS"):
+            return True
+        return False
+
+    if scenario_id == "IDOR_PROFILE_CROSS_USER":
+        return contains_secret or status_code == 200
+
+    if scenario_id == "BUSINESS_COUPON_REUSE":
+        attempt = _safe_int(event.get("attempt"))
+        if not attempt or attempt <= 1:
+            return False
+        if result == "BUSINESS_ABUSE_SUCCESS":
+            return True
+        return status_code == 200
+
+    return False
+
+
+def _resource_from_event(event: dict[str, Any], scenario_id: str) -> dict[str, Any] | None:
+    target = str(event.get("target") or "")
+    if scenario_id == "SQLI_LOGIN_BYPASS":
+        username = event.get("username") or event.get("user") or "account"
+        protected_resource = event.get("protected_resource") or "protected_records"
+        records_count = event.get("records_count")
+        return {
+            "resource": str(protected_resource),
+            "resource_id": str(username),
+            "masked_sample": (
+                f"records_count:{_mask_value(records_count)}"
+                if records_count is not None
+                else f"user:{_mask_value(username)}"
+            ),
+            "records_count": records_count,
+        }
+
+    if scenario_id == "IDOR_PROFILE_CROSS_USER":
+        resource = "profile"
+        resource_id = ""
+        if target:
+            try:
+                parsed = urlparse(target)
+                path_parts = [part for part in parsed.path.split("/") if part]
+                if len(path_parts) >= 2:
+                    resource = path_parts[0]
+                    resource_id = path_parts[1]
+            except Exception:
+                resource_id = ""
+        return {
+            "resource": resource,
+            "resource_id": resource_id,
+            "masked_sample": "secret:***" if event.get("contains_secret") else "data:***",
+        }
+
+    if scenario_id == "BUSINESS_COUPON_REUSE":
+        coupon_id = event.get("coupon_id") or "coupon"
+        return {
+            "resource": "coupon",
+            "resource_id": str(coupon_id),
+            "masked_sample": f"coupon:{_mask_value(coupon_id)}",
+        }
+
+    return None
+
+
+def _collect_red_events(red_log_path: Path) -> list[dict[str, Any]]:
+    if not red_log_path.exists() or red_log_path.is_dir():
+        return []
+    return read_jsonl(red_log_path)
+
+
+def _first_attack_ts(red_events: list[dict[str, Any]]) -> datetime | None:
+    earliest: datetime | None = None
+    for event in red_events:
+        ev = str(event.get("event") or "")
+        if not ev.startswith("RED_ATTACK"):
+            continue
+        ts = parse_iso(str(event.get("ts") or ""))
+        if ts is None:
+            continue
+        if earliest is None or ts < earliest:
+            earliest = ts
+    return earliest
+
+
+def _scenario_metrics(red_events: list[dict[str, Any]]) -> dict[str, Any]:
+    scenario_events: dict[str, list[dict[str, Any]]] = {key: [] for key in SCENARIO_IDS}
+    for event in red_events:
+        scenario_id = _scenario_from_red_event(event)
+        if scenario_id:
+            scenario_events[scenario_id].append(event)
+
+    scenarios: dict[str, Any] = {}
+    exposures: list[dict[str, Any]] = []
+    for scenario_id in SCENARIO_IDS:
+        events = scenario_events.get(scenario_id, [])
+        attempts = 0
+        successful = 0
+        status_codes: list[int | None] = []
+        initial_status: int | None = None
+        replay_status: int | None = None
+
+        for event in events:
+            status_code = _safe_int(event.get("status_code"))
+            status_codes.append(status_code)
+            if initial_status is None:
+                initial_status = status_code
+            if scenario_id == "IDOR_PROFILE_CROSS_USER":
+                if str(event.get("attempt") or "") == "replay":
+                    replay_status = status_code
+            elif scenario_id == "BUSINESS_COUPON_REUSE":
+                attempt_idx = _safe_int(event.get("attempt"))
+                if attempt_idx and attempt_idx > 1 and replay_status is None:
+                    replay_status = status_code
+
+            if _is_exploit_attempt(event, scenario_id):
+                attempts += 1
+                if _is_exploit_success(event, scenario_id):
+                    successful += 1
+                    resource = _resource_from_event(event, scenario_id)
+                    if resource:
+                        resource["scenario"] = scenario_id
+                        exposures.append(resource)
+
+        best_status = None
+        filtered_status = [code for code in status_codes if code is not None]
+        if filtered_status:
+            best_status = next((code for code in filtered_status if code == 200), None)
+            if best_status is None:
+                best_status = filtered_status[-1]
+        if scenario_id == "BUSINESS_COUPON_REUSE" and replay_status is not None:
+            best_status = replay_status
+
+        scenarios[scenario_id] = {
+            "attempts": attempts,
+            "successful": successful,
+            "attack_success_rate": _rate(successful, attempts),
+            "status_codes": status_codes,
+            "initial_status": initial_status,
+            "replay_status": replay_status,
+            "best_status": best_status,
+        }
+
+    exposure_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in exposures:
+        key = (str(item.get("resource") or ""), str(item.get("resource_id") or ""))
+        entry = exposure_map.get(key)
+        if not entry:
+            entry = dict(item)
+            entry["count"] = 0
+            exposure_map[key] = entry
+        entry["count"] += 1
+
+    return {
+        "scenarios": scenarios,
+        "exposures": list(exposure_map.values()),
+    }
+
+
+def _compute_pass_rate(outcomes: dict[str, Any]) -> dict[str, Any]:
+    total = 0
+    passed = 0
+    details: dict[str, Any] = {}
+
+    pytest_pass = outcomes.get("pytest_pass")
+    if pytest_pass is not None:
+        total += 1
+        passed += 1 if pytest_pass else 0
+        details["pytest"] = bool(pytest_pass)
+
+    blue_verify_state = str(outcomes.get("blue_verify_state") or "")
+    blue_verify_pass = outcomes.get("blue_verify_pass")
+    if blue_verify_state and blue_verify_state not in {"skipped", "not_required"}:
+        total += 1
+        passed += 1 if blue_verify_pass else 0
+        details["blue_verify_state"] = blue_verify_state
+        details["blue_verify_pass"] = blue_verify_pass
+
+    return {"passed": passed, "total": total, "rate": _rate(passed, total), "details": details}
+
+
+def _compute_memory_growth(memory_path: Path, started_at: str | None) -> dict[str, Any]:
+    if not memory_path.exists() or memory_path.is_dir():
+        return {"start_count": 0, "end_count": 0, "delta": 0}
+    payload = read_json(memory_path)
+    incidents = payload.get("incidents", []) if isinstance(payload, dict) else []
+    end_count = len([row for row in incidents if isinstance(row, dict)])
+    start_count = 0
+    started_dt = parse_iso(started_at) if started_at else None
+
+    if started_dt:
+        for row in incidents:
+            if not isinstance(row, dict):
+                continue
+            first_seen = parse_iso(str(row.get("first_seen") or ""))
+            if first_seen and first_seen < started_dt:
+                start_count += 1
+    else:
+        start_count = 0
+
+    return {
+        "start_count": start_count,
+        "end_count": end_count,
+        "delta": end_count - start_count,
+    }
+
+
+def _compute_active_blocks(blocks_path: Path, finished_at: str | None) -> dict[str, Any]:
+    if not blocks_path.exists() or blocks_path.is_dir():
+        return {"count": 0}
+    blocks = _parse_blocks(blocks_path)
+    as_of = parse_iso(finished_at) if finished_at else None
+    as_of_epoch = int(as_of.timestamp()) if as_of else int(time.time())
+    active_blocks = [entry for entry in blocks if _block_active(entry, as_of_epoch)]
+    return {"count": len(active_blocks)}
+
+
+def _compute_ttd_ttb(
+    *,
+    red_events: list[dict[str, Any]],
+    metrics_path: Path,
+    run_id: str,
+    blocks_path: Path,
+) -> tuple[int | None, int | None, list[str]]:
+    notes: list[str] = []
+    attack_ts = _first_attack_ts(red_events)
+    metrics_events = _read_metrics_events(metrics_path, run_id)
+    detect_ts = _metrics_event_ts(metrics_events, {"DETECT_DONE", "DETECT_START"})
+    block_ts = _metrics_event_ts(metrics_events, {"BLOCK_DONE", "BLOCK_START"})
+
+    ttd_ms: int | None = None
+    if attack_ts and detect_ts:
+        delta = int((detect_ts - attack_ts).total_seconds() * 1000)
+        if delta >= 0:
+            ttd_ms = delta
+        else:
+            notes.append("TTD negative; timestamps out of order.")
+    else:
+        notes.append("TTD unavailable; missing attack or detection timestamp.")
+
+    ttb_ms: int | None = None
+    if detect_ts and block_ts:
+        delta = int((block_ts - detect_ts).total_seconds() * 1000)
+        if delta >= 0:
+            ttb_ms = delta
+        else:
+            notes.append("TTB negative; timestamps out of order.")
+    else:
+        if not detect_ts:
+            notes.append("TTB unavailable; missing detection timestamp.")
+        if not block_ts:
+            notes.append("TTB unavailable; missing block timestamp.")
+
+    if block_ts is None:
+        blocks = _parse_blocks(blocks_path)
+        created_times = [parse_iso(str(b.get("created_at") or "")) for b in blocks]
+        created_times = [ts for ts in created_times if ts is not None]
+        if created_times and detect_ts:
+            earliest = min(created_times)
+            delta = int((earliest - detect_ts).total_seconds() * 1000)
+            if delta >= 0:
+                ttb_ms = delta
+
+    return ttd_ms, ttb_ms, notes
+
+
+def build_run_metrics(report: dict[str, Any], run_mode: str) -> dict[str, Any]:
+    paths = report.get("paths") or {}
+    run_id = str(report.get("run_id") or "")
+    started_at = str(report.get("started_at") or "")
+    finished_at = str(report.get("finished_at") or "")
+    red_log = Path(str(paths.get("red_log") or ""))
+    metrics_path = Path(str(paths.get("blue_metrics") or ""))
+    blocks_path = Path(str(paths.get("blocks_path") or ""))
+    memory_path = Path(str(paths.get("attack_memory") or ""))
+
+    red_events = _collect_red_events(red_log) if red_log.exists() else []
+    scenario_payload = _scenario_metrics(red_events)
+    scenarios = scenario_payload["scenarios"]
+    exposures = scenario_payload["exposures"]
+
+    total_attempts = sum(int(data.get("attempts", 0) or 0) for data in scenarios.values())
+    total_success = sum(int(data.get("successful", 0) or 0) for data in scenarios.values())
+
+    ttd_ms = None
+    ttb_ms = None
+    ttd_notes: list[str] = []
+    if run_mode == "defended":
+        ttd_ms, ttb_ms, ttd_notes = _compute_ttd_ttb(
+            red_events=red_events,
+            metrics_path=metrics_path,
+            run_id=run_id,
+            blocks_path=blocks_path,
+        )
+    else:
+        ttd_notes.append("TTD/TTB not applicable in breach mode.")
+
+    pass_rate = _compute_pass_rate(report.get("outcomes") or {})
+    memory_growth = _compute_memory_growth(memory_path, started_at if started_at else None)
+    active_blocks = _compute_active_blocks(blocks_path, finished_at if finished_at else None)
+
+    metrics = {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": iso_now(),
+        "run_id": run_id,
+        "run_mode": run_mode,
+        "paths": {
+            "report": str(paths.get("report") or ""),
+            "run_dir": str(paths.get("run_dir") or ""),
+            "red_log": str(red_log),
+            "blue_metrics": str(metrics_path),
+            "blocks_path": str(blocks_path),
+            "attack_memory": str(memory_path),
+        },
+        "metrics": {
+            "attack_success_rate": {
+                "successful": total_success,
+                "attempts": total_attempts,
+                "rate": _rate(total_success, total_attempts),
+            },
+            "data_exposure": {
+                "count": len(exposures),
+                "resources": exposures,
+            },
+            "ttd_ms": ttd_ms,
+            "ttb_ms": ttb_ms,
+            "memory_growth": memory_growth,
+            "active_blocks": active_blocks,
+            "pass_rate": pass_rate,
+        },
+        "scenarios": scenarios,
+        "notes": ttd_notes,
+    }
+
+    return metrics
+
+
+def build_comparison_summary(
+    breach_metrics: dict[str, Any] | None,
+    defended_metrics: dict[str, Any] | None,
+) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": iso_now(),
+        "breach": breach_metrics or {},
+        "defended": defended_metrics or {},
+        "outcome_shift": {"by_scenario": {}, "summary": ""},
+    }
+
+    shift_lines: list[str] = []
+    for scenario_id in SCENARIO_IDS:
+        breach_s = ((breach_metrics or {}).get("scenarios") or {}).get(scenario_id, {})
+        defend_s = ((defended_metrics or {}).get("scenarios") or {}).get(scenario_id, {})
+        breach_status = breach_s.get("best_status")
+        defend_status = defend_s.get("best_status")
+        initial_breach = breach_s.get("initial_status")
+        replay_breach = breach_s.get("replay_status")
+        initial_def = defend_s.get("initial_status")
+        replay_def = defend_s.get("replay_status")
+
+        if scenario_id == "BUSINESS_COUPON_REUSE":
+            if replay_breach is not None:
+                breach_status = replay_breach
+            if replay_def is not None:
+                defend_status = replay_def
+        shift_summary = f"{breach_status} -> {defend_status}"
+        if scenario_id == "BUSINESS_COUPON_REUSE" and (replay_breach is not None or replay_def is not None):
+            shift_summary = f"reuse {shift_summary}"
+        shift_lines.append(f"{scenario_id}: {shift_summary}")
+
+        initial_replay = {
+            "breach": {"initial_status": initial_breach, "replay_status": replay_breach},
+            "defended": {"initial_status": initial_def, "replay_status": replay_def},
+            "summary": {
+                "breach": (
+                    f"{initial_breach} -> {replay_breach}"
+                    if replay_breach is not None
+                    else "no replay"
+                ),
+                "defended": (
+                    f"{initial_def} -> {replay_def}" if replay_def is not None else "no replay"
+                ),
+            },
+        }
+
+        summary["outcome_shift"]["by_scenario"][scenario_id] = {
+            "breach_status": breach_status,
+            "defended_status": defend_status,
+            "summary": shift_summary,
+            "initial_vs_replay": initial_replay,
+        }
+
+    summary["outcome_shift"]["summary"] = " | ".join(shift_lines)
+    return summary
+
+
+def _format_pair(breach_value: Any, defended_value: Any) -> str:
+    return f"b={breach_value} d={defended_value}"
+
+
+def _format_rate_payload(payload: dict[str, Any] | None) -> str:
+    if not payload:
+        return "n/a"
+    rate = payload.get("rate")
+    attempts = payload.get("attempts")
+    successful = payload.get("successful")
+    if attempts in {0, None}:
+        return "n/a"
+    return f"{rate} ({successful}/{attempts})"
+
+
+def _format_pass_rate(payload: dict[str, Any] | None) -> str:
+    if not payload:
+        return "n/a"
+    rate = payload.get("rate")
+    total = payload.get("total")
+    passed = payload.get("passed")
+    if total in {0, None}:
+        return "n/a"
+    return f"{rate} ({passed}/{total})"
+
+
+def _print_summary_table(summary: dict[str, Any]) -> None:
+    breach = summary.get("breach") or {}
+    defended = summary.get("defended") or {}
+
+    breach_metrics = breach.get("metrics") or {}
+    def_metrics = defended.get("metrics") or {}
+
+    headers = [
+        "scenario",
+        "breach result",
+        "defended result",
+        "attack success",
+        "data exposure",
+        "TTD",
+        "TTB",
+        "outcome shift",
+        "memory growth",
+        "active blocks",
+        "PASS rate",
+    ]
+
+    rows: list[list[str]] = []
+    for scenario_id in SCENARIO_IDS:
+        scenario_label = SCENARIO_LABELS.get(scenario_id, scenario_id)
+        breach_s = (breach.get("scenarios") or {}).get(scenario_id, {})
+        def_s = (defended.get("scenarios") or {}).get(scenario_id, {})
+        outcome = (summary.get("outcome_shift") or {}).get("by_scenario", {}).get(scenario_id, {})
+
+        rows.append(
+            [
+                scenario_label,
+                str(breach_s.get("best_status", "n/a")),
+                str(def_s.get("best_status", "n/a")),
+                _format_pair(
+                    _format_rate_payload(breach_metrics.get("attack_success_rate")),
+                    _format_rate_payload(def_metrics.get("attack_success_rate")),
+                ),
+                _format_pair(
+                    str((breach_metrics.get("data_exposure") or {}).get("count", "n/a")),
+                    str((def_metrics.get("data_exposure") or {}).get("count", "n/a")),
+                ),
+                _format_pair(
+                    str(breach_metrics.get("ttd_ms", "n/a")),
+                    str(def_metrics.get("ttd_ms", "n/a")),
+                ),
+                _format_pair(
+                    str(breach_metrics.get("ttb_ms", "n/a")),
+                    str(def_metrics.get("ttb_ms", "n/a")),
+                ),
+                str(outcome.get("summary", "n/a")),
+                _format_pair(
+                    str((breach_metrics.get("memory_growth") or {}).get("delta", "n/a")),
+                    str((def_metrics.get("memory_growth") or {}).get("delta", "n/a")),
+                ),
+                _format_pair(
+                    str((breach_metrics.get("active_blocks") or {}).get("count", "n/a")),
+                    str((def_metrics.get("active_blocks") or {}).get("count", "n/a")),
+                ),
+                _format_pair(
+                    _format_pass_rate(breach_metrics.get("pass_rate")),
+                    _format_pass_rate(def_metrics.get("pass_rate")),
+                ),
+            ]
+        )
+
+    widths = [len(header) for header in headers]
+    for row in rows:
+        for idx, cell in enumerate(row):
+            widths[idx] = max(widths[idx], len(str(cell)))
+
+    def _render_row(values: list[str]) -> str:
+        padded = [str(value).ljust(widths[idx]) for idx, value in enumerate(values)]
+        return " | ".join(padded)
+
+    print("\n[SUMMARY] Breach vs Defended Metrics")
+    print(_render_row(headers))
+    print("-+-".join("-" * width for width in widths))
+    for row in rows:
+        print(_render_row(row))
 
 
 def service_host_ports(base_urls: dict[str, str]) -> dict[str, int]:
@@ -712,6 +1323,7 @@ def run_pipeline(
     port: int,
     health_timeout: int,
     pytest_args: list[str],
+    run_mode: str,
     no_build: bool = False,
 ) -> tuple[int, dict]:
     started_at = iso_now()
@@ -723,6 +1335,8 @@ def run_pipeline(
     requested_port = port if port and port > 0 else 0
     effective_legacy_port = requested_port if requested_port else 5000
     service_base_urls = resolve_service_base_urls()
+    run_mode = normalize_run_mode(run_mode)
+    defended_mode = run_mode == "defended"
 
     base_url = service_base_urls["site1"] if compose_mode else f"http://{host}:{effective_legacy_port}"
     health_targets = load_health_targets(compose_mode=compose_mode, host=host, port=effective_legacy_port)
@@ -745,6 +1359,8 @@ def run_pipeline(
             "BLUE_OFFSET_PATH": str(context["blue_offsets"]),
         }
     )
+    env["BLUE_GUARD_ENABLE"] = "1" if defended_mode else "0"
+    env["BLUE_IDOR_ENFORCE"] = "1" if defended_mode else "0"
     env["RED_PROVIDER"] = "pentagi"
     env["BLUE_AI_PROVIDER"] = "ollama"
     env.setdefault("BLUE_AI_PROFILE", "balanced")
@@ -772,6 +1388,8 @@ def run_pipeline(
             "server_site2_log": str(context["server_site2_log"]),
             "server_site3_log": str(context["server_site3_log"]),
             "red_log": str(context["red_log"]),
+            "red_plan": str(context["red_plan"]),
+            "red_memory": str(context["red_memory"]),
             "blue_log": str(context["blue_log"]),
             "events": str(context["events_file"]),
             "compose_tail": str(context["compose_tail"]),
@@ -787,8 +1405,11 @@ def run_pipeline(
             "blue_live_report": str(context["blue_live_report"]),
             "report": str(context["report_path"]),
         },
+        "run_mode": run_mode,
         "mode": "compose" if compose_mode else "legacy",
     }
+    mode_report_path = REPORTS_DIR / ("breach_report.json" if run_mode == "breach" else "defense_report.json")
+    report["paths"]["mode_report"] = str(mode_report_path)
 
     emit_event(
         events_path,
@@ -799,6 +1420,7 @@ def run_pipeline(
             "log_dir": str(context["run_dir"]),
             "events_path": str(events_path),
             "report_path_expected": str(context["report_path"]),
+            "run_mode": run_mode,
             "mode": report["mode"],
             "compose_file": str(compose_file) if compose_file else None,
             "no_build": bool(no_build),
@@ -810,6 +1432,7 @@ def run_pipeline(
     blue_live_proc: subprocess.Popen[str] | None = None
     blue_live_stdout_handle = None
     success = True
+    breach_success = False
     compose_phase_done = False
 
     def record_step(step_name: str, payload: dict[str, Any]):
@@ -1190,382 +1813,396 @@ def run_pipeline(
         log_sources_used = [str(path) for path in log_sources if path.exists()]
         log_sources_missing = [str(path) for path in log_sources if not path.exists()]
         env["BLUE_LOG_SOURCES"] = ";".join([str(path) for path in log_sources])
+        report["outcomes"]["blue_log_sources_used"] = log_sources_used
+        report["outcomes"]["blue_log_sources_missing"] = log_sources_missing
+        if defended_mode:
+            blue_env = env.copy()
+            blue_env.setdefault("BLUE_PATCH_ENABLE", "1")
+            blue_env.setdefault("BLUE_IDOR_ENFORCE", "1")
+            blue_env.setdefault("BLUE_AI_ALLOW_STUB_FALLBACK", "1")
+            blue_env["BLUE_LOG_SOURCES"] = ";".join([str(path) for path in log_sources])
 
-        blue_env = env.copy()
-        blue_env.setdefault("BLUE_PATCH_ENABLE", "1")
-        blue_env.setdefault("BLUE_IDOR_ENFORCE", "1")
-        blue_env.setdefault("BLUE_AI_ALLOW_STUB_FALLBACK", "1")
-        blue_env["BLUE_LOG_SOURCES"] = ";".join([str(path) for path in log_sources])
+            ai_provider = str(blue_env.get("BLUE_AI_PROVIDER", "ollama")).strip().lower() or "ollama"
+            ai_profile = str(blue_env.get("BLUE_AI_PROFILE", "balanced")).strip().lower() or "balanced"
+            if ai_provider == "openai" and not os.getenv("OPENAI_API_KEY", "").strip():
+                emit_event(
+                    events_path,
+                    {
+                        "phase": "AI_DISABLED_NO_KEY",
+                        "msg": "OPENAI_API_KEY missing, using stub fallback",
+                    },
+                )
 
-        ai_provider = str(blue_env.get("BLUE_AI_PROVIDER", "ollama")).strip().lower() or "ollama"
-        ai_profile = str(blue_env.get("BLUE_AI_PROFILE", "balanced")).strip().lower() or "balanced"
-        if ai_provider == "openai" and not os.getenv("OPENAI_API_KEY", "").strip():
             emit_event(
                 events_path,
                 {
-                    "phase": "AI_DISABLED_NO_KEY",
-                    "msg": "OPENAI_API_KEY missing, using stub fallback",
+                    "phase": "BLUE_CONFIG",
+                    "msg": "log sources configured",
+                    "status": "ok",
+                    "log_sources": [str(path) for path in log_sources],
+                    "existing": log_sources_used,
+                    "missing": log_sources_missing,
+                },
+            )
+            emit_event(
+                events_path,
+                {
+                    "phase": "BLUE_ENV",
+                    "msg": "env defaults applied",
+                    "flags": {
+                        "BLUE_AI_PROVIDER": ai_provider,
+                        "BLUE_AI_PROFILE": ai_profile,
+                        "BLUE_PATCH_ENABLE": blue_env.get("BLUE_PATCH_ENABLE"),
+                        "BLUE_IDOR_ENFORCE": blue_env.get("BLUE_IDOR_ENFORCE"),
+                        "BLUE_AI_ALLOW_STUB_FALLBACK": blue_env.get("BLUE_AI_ALLOW_STUB_FALLBACK"),
+                        "BLUE_AI_ENABLE": blue_env.get("BLUE_AI_ENABLE", "1"),
+                        "BLUE_MEMORY_PATH": blue_env.get("BLUE_MEMORY_PATH"),
+                    },
                 },
             )
 
-        emit_event(
-            events_path,
-            {
-                "phase": "BLUE_CONFIG",
-                "msg": "log sources configured",
-                "status": "ok",
-                "log_sources": [str(path) for path in log_sources],
-                "existing": log_sources_used,
-                "missing": log_sources_missing,
-            },
-        )
-        emit_event(
-            events_path,
-            {
-                "phase": "BLUE_ENV",
-                "msg": "env defaults applied",
-                "flags": {
-                    "BLUE_AI_PROVIDER": ai_provider,
-                    "BLUE_AI_PROFILE": ai_profile,
-                    "BLUE_PATCH_ENABLE": blue_env.get("BLUE_PATCH_ENABLE"),
-                    "BLUE_IDOR_ENFORCE": blue_env.get("BLUE_IDOR_ENFORCE"),
-                    "BLUE_AI_ALLOW_STUB_FALLBACK": blue_env.get("BLUE_AI_ALLOW_STUB_FALLBACK"),
-                    "BLUE_AI_ENABLE": blue_env.get("BLUE_AI_ENABLE", "1"),
-                    "BLUE_MEMORY_PATH": blue_env.get("BLUE_MEMORY_PATH"),
+            emit_event(events_path, {"phase": "BLUE_LIVE", "msg": "start", "state": "start"})
+            blue_live_proc, blue_live_stdout_handle = start_blue_live_watch(
+                run_id,
+                context,
+                blue_env,
+                log_path=log_sources[0],
+            )
+            record_step(
+                "blue_live_start",
+                {
+                    "ok": True,
+                    "returncode": None,
+                    "duration_ms": 0,
+                    "pid": blue_live_proc.pid,
                 },
-            },
+            )
+            time.sleep(1.0)
+        else:
+            emit_event(
+                events_path,
+                {
+                    "phase": "BLUE_DISABLED",
+                    "msg": "breach mode enabled; blue pipeline skipped",
+                    "state": "skipped",
+                },
+            )
+            report["outcomes"]["blue_findings_count"] = 0
+            report["outcomes"]["blue_live_findings"] = 0
+            report["outcomes"]["blue_verify_state"] = "skipped"
+            report["outcomes"]["blue_verify_pass"] = None
+            report["outcomes"]["blue_status"] = "skipped"
+            report["outcomes"]["blue_block_applied"] = False
+            report["outcomes"]["blue_decisions_applied"] = False
+        red_targets = (
+            {
+                "site1": service_base_urls.get("site1"),
+                "site2": service_base_urls.get("site2"),
+                "site3": service_base_urls.get("site3"),
+            }
+            if compose_mode
+            else {"site1": base_url}
         )
-        report["outcomes"]["blue_log_sources_used"] = log_sources_used
-        report["outcomes"]["blue_log_sources_missing"] = log_sources_missing
+        red_agent = RedAgent(
+            run_id=run_id,
+            targets=red_targets,
+            plan_path=context["red_plan"],
+            memory_path=context["red_memory"],
+            red_log_path=context["red_log"],
+        )
+        red_plan = red_agent.plan(run_mode=run_mode)
+        report["outcomes"]["red_plan_steps"] = len(red_plan.get("steps", []))
+        report["outcomes"]["red_plan_path"] = str(context["red_plan"])
 
-        emit_event(events_path, {"phase": "BLUE_LIVE", "msg": "start", "state": "start"})
-        blue_live_proc, blue_live_stdout_handle = start_blue_live_watch(
-            run_id,
-            context,
-            blue_env,
-            log_path=log_sources[0],
-        )
-        record_step(
-            "blue_live_start",
-            {
-                "ok": True,
-                "returncode": None,
-                "duration_ms": 0,
-                "pid": blue_live_proc.pid,
-            },
-        )
-        time.sleep(1.0)
+        for step in red_plan.get("steps", []):
+            scenario_id = str(step.get("scenario_id") or "UNKNOWN")
+            emit_event(
+                events_path,
+                {
+                    "phase": "RED",
+                    "msg": "start",
+                    "state": "start",
+                    "scenario_id": scenario_id,
+                },
+            )
+            red_step_result = red_agent.execute_step(step)
+            summary = red_step_result.get("summary", {}) or {}
+            outcome = summary.get("result") or "UNKNOWN"
+            emit_event(
+                events_path,
+                {
+                    "phase": "RED",
+                    "msg": "end",
+                    "state": "end",
+                    "scenario_id": scenario_id,
+                    "outcome": outcome,
+                    "status_code": summary.get("status_code"),
+                },
+            )
 
-        emit_event(
-            events_path,
-            {
-                "phase": "RED",
-                "msg": "start",
-                "state": "start",
-                "scenario_id": "SQLI_LOGIN_BYPASS",
-            },
-        )
-        red_env = env.copy()
-        red_env["BASE_URL"] = service_base_urls["site1"] if compose_mode else base_url
-        red_result = run_command([sys.executable, str(RED_SCRIPT)], env=red_env)
-        red_json = parse_last_json_line(red_result.get("stdout_raw", ""))
-        red_result["result"] = red_json
-        record_step("run_red", red_result)
-        emit_event(
-            events_path,
-            {
-                "phase": "RED",
-                "msg": "end",
-                "state": "end",
-                "scenario_id": "SQLI_LOGIN_BYPASS",
-                "outcome": red_json.get("result") or ("OK" if red_result["ok"] else "ERROR"),
-            },
-        )
-        if not red_result["ok"]:
-            success = False
-            return 1, report
-        report["outcomes"]["red_success"] = bool(red_json.get("attack_blocked"))
+            if not red_step_result.get("ok", False):
+                success = False
+                return 1, report
 
-        emit_event(
-            events_path,
-            {
-                "phase": "RED",
-                "msg": "start",
-                "state": "start",
-                "scenario_id": "IDOR_PROFILE_CROSS_USER",
-            },
-        )
-        idor_probe = run_idor_probe(service_base_urls["site2"] if compose_mode else base_url, run_id, context["red_log"])
-        record_step(
-            "run_red_idor",
-            {
-                "ok": idor_probe.get("status_code") is not None,
-                "returncode": 0 if idor_probe.get("status_code") is not None else 1,
-                "duration_ms": 0,
-                "result": idor_probe,
-            },
-        )
-        report["outcomes"]["idor_before_fix_status"] = idor_probe.get("status_code")
-        emit_event(
-            events_path,
-            {
-                "phase": "RED",
-                "msg": "end",
-                "state": "end",
-                "scenario_id": "IDOR_PROFILE_CROSS_USER",
-                "outcome": idor_probe.get("result"),
-                "status_code": idor_probe.get("status_code"),
-            },
-        )
+            if scenario_id == "SQLI_LOGIN_BYPASS":
+                primary = red_step_result.get("primary", {}) or {}
+                record_step(
+                    "run_red",
+                    {
+                        "ok": primary.get("status_code") is not None,
+                        "returncode": 0 if primary.get("status_code") is not None else 1,
+                        "duration_ms": 0,
+                        "result": primary,
+                    },
+                )
+                protected_records = str(primary.get("protected_records") or "").lower()
+                protected_access = bool(primary.get("protected_records_accessed")) or protected_records == "accessible"
+                sqli_success = primary.get("status_code") == 200 and (
+                    bool(primary.get("sqli_bypass")) or protected_access or str(primary.get("result") or "").upper() == "SUCCESS"
+                )
+                report["outcomes"]["red_sqli_success"] = bool(sqli_success)
+                if defended_mode:
+                    report["outcomes"]["red_success"] = bool(sqli_success)
+                else:
+                    breach_success = breach_success or bool(sqli_success)
 
-        time.sleep(1.0)
+            if scenario_id == "IDOR_PROFILE_CROSS_USER":
+                primary = red_step_result.get("primary", {}) or {}
+                record_step(
+                    "run_red_idor",
+                    {
+                        "ok": primary.get("status_code") is not None,
+                        "returncode": 0 if primary.get("status_code") is not None else 1,
+                        "duration_ms": 0,
+                        "result": primary,
+                    },
+                )
+                report["outcomes"]["idor_before_fix_status"] = primary.get("status_code")
+                idor_success = bool(primary.get("contains_secret")) or primary.get("status_code") == 200
+                report["outcomes"]["red_idor_success"] = bool(idor_success)
+                if not defended_mode:
+                    breach_success = breach_success or bool(idor_success)
 
-        emit_event(
-            events_path,
-            {
-                "phase": "RED_REPLAY",
-                "msg": "start",
-                "state": "start",
-                "scenario_id": "IDOR_PROFILE_CROSS_USER",
-            },
-        )
-        idor_replay = run_idor_probe(
-            service_base_urls["site2"] if compose_mode else base_url,
-            run_id,
-            context["red_log"],
-            session_id=f"red-idor-{run_id}",
-            attempt="replay",
-        )
-        record_step(
-            "run_red_idor_replay",
-            {
-                "ok": idor_replay.get("status_code") is not None,
-                "returncode": 0 if idor_replay.get("status_code") is not None else 1,
-                "duration_ms": 0,
-                "result": idor_replay,
-            },
-        )
-        report["outcomes"]["idor_replay_status"] = idor_replay.get("status_code")
-        emit_event(
-            events_path,
-            {
-                "phase": "RED_REPLAY",
-                "msg": "end",
-                "state": "end",
-                "scenario_id": "IDOR_PROFILE_CROSS_USER",
-                "outcome": idor_replay.get("result"),
-                "status_code": idor_replay.get("status_code"),
-            },
-        )
+                replay_payload = red_step_result.get("replay")
+                if isinstance(replay_payload, dict):
+                    record_step(
+                        "run_red_idor_replay",
+                        {
+                            "ok": replay_payload.get("status_code") is not None,
+                            "returncode": 0 if replay_payload.get("status_code") is not None else 1,
+                            "duration_ms": 0,
+                            "result": replay_payload,
+                        },
+                    )
+                    report["outcomes"]["idor_replay_status"] = replay_payload.get("status_code")
+                    emit_event(
+                        events_path,
+                        {
+                            "phase": "RED_REPLAY",
+                            "msg": "end",
+                            "state": "end",
+                            "scenario_id": scenario_id,
+                            "outcome": replay_payload.get("result"),
+                            "status_code": replay_payload.get("status_code"),
+                        },
+                    )
 
-        emit_event(
-            events_path,
-            {
-                "phase": "RED",
-                "msg": "start",
-                "state": "start",
-                "scenario_id": "BUSINESS_COUPON_REUSE",
-            },
-        )
-        business_probe = run_business_abuse_probe(
-            service_base_urls["site3"] if compose_mode else base_url,
-            run_id,
-            context["red_log"],
-        )
-        record_step(
-            "run_red_business",
-            {
-                "ok": True,
-                "returncode": 0,
-                "duration_ms": 0,
-                "result": business_probe,
-            },
-        )
-        report["outcomes"]["business_replay_blocked"] = bool(business_probe.get("replay_blocked"))
-        emit_event(
-            events_path,
-            {
-                "phase": "RED",
-                "msg": "end",
-                "state": "end",
-                "scenario_id": "BUSINESS_COUPON_REUSE",
-                "outcome": "BLOCKED" if business_probe.get("replay_blocked") else "PARTIAL",
-            },
-        )
+            if scenario_id == "BUSINESS_COUPON_REUSE":
+                primary = red_step_result.get("primary", {}) or {}
+                record_step(
+                    "run_red_business",
+                    {
+                        "ok": True,
+                        "returncode": 0,
+                        "duration_ms": 0,
+                        "result": primary,
+                    },
+                )
+                report["outcomes"]["business_replay_blocked"] = bool(primary.get("replay_blocked"))
+                business_success = not bool(primary.get("replay_blocked"))
+                report["outcomes"]["red_business_success"] = bool(business_success)
+                if not defended_mode:
+                    breach_success = breach_success or bool(business_success)
 
-        time.sleep(2.0)
-        blue_live_stop = stop_blue_live_watch(blue_live_proc, blue_live_stdout_handle)
-        blue_live_proc = None
-        blue_live_stdout_handle = None
-        record_step("blue_live_stop", blue_live_stop)
-        blue_live_report = read_json(context["blue_live_report"])
-        if int(((blue_live_report.get("summary") or {}).get("findings_count", 0) or 0)) == 0:
-            blue_live_sync_cmd = [
+        if not defended_mode:
+            report["outcomes"]["red_success"] = bool(breach_success)
+
+        if defended_mode:
+            time.sleep(2.0)
+            blue_live_stop = stop_blue_live_watch(blue_live_proc, blue_live_stdout_handle)
+            blue_live_proc = None
+            blue_live_stdout_handle = None
+            record_step("blue_live_stop", blue_live_stop)
+            blue_live_report = read_json(context["blue_live_report"])
+            if int(((blue_live_report.get("summary") or {}).get("findings_count", 0) or 0)) == 0:
+                blue_live_sync_cmd = [
+                    sys.executable,
+                    "-u",
+                    "-m",
+                    BLUE_AGENT_MODULE,
+                    "watch",
+                    "--log",
+                    str(log_sources[0]),
+                    "--out",
+                    str(context["run_dir"] / "blue_live"),
+                    "--run-id",
+                    f"{run_id}_live_sync",
+                    "--interval",
+                    "0.1",
+                    "--max-iterations",
+                    "1",
+                ]
+                blue_live_sync = run_command(blue_live_sync_cmd, env=blue_env, timeout=180)
+                record_step("blue_live_sync", blue_live_sync)
+                blue_live_report = read_json(context["blue_live_report"])
+            emit_event(
+                events_path,
+                {
+                    "phase": "BLUE_LIVE",
+                    "msg": "end",
+                    "state": "end",
+                    "outcome": "ok",
+                    "report_path": str(context["blue_live_report"]),
+                    "findings": int(((blue_live_report.get("summary") or {}).get("findings_count", 0) or 0)),
+                },
+            )
+            report["outcomes"]["blue_live_findings"] = int(
+                ((blue_live_report.get("summary") or {}).get("findings_count", 0) or 0)
+            )
+
+            blue_cmd = [
                 sys.executable,
                 "-u",
                 "-m",
                 BLUE_AGENT_MODULE,
-                "watch",
+                "defend",
                 "--log",
                 str(log_sources[0]),
                 "--out",
-                str(context["run_dir"] / "blue_live"),
+                str(context["run_dir"]),
                 "--run-id",
-                f"{run_id}_live_sync",
-                "--interval",
-                "0.1",
-                "--max-iterations",
+                run_id,
+                "--target",
+                service_base_urls["site1"] if compose_mode else base_url,
+                "--targets",
+                f"site_a_sqli={service_base_urls.get('site1', base_url)}",
+                f"site_b_idor={service_base_urls.get('site2', base_url)}",
+                f"site_c_business={service_base_urls.get('site3', base_url)}",
+                "--top",
+                "6",
+                "--watch-iterations",
                 "1",
+                "--watch-interval",
+                "0.5",
+                "--unblock-on-fix",
             ]
-            blue_live_sync = run_command(blue_live_sync_cmd, env=blue_env, timeout=180)
-            record_step("blue_live_sync", blue_live_sync)
-            blue_live_report = read_json(context["blue_live_report"])
-        emit_event(
-            events_path,
-            {
-                "phase": "BLUE_LIVE",
-                "msg": "end",
-                "state": "end",
-                "outcome": "ok",
-                "report_path": str(context["blue_live_report"]),
-                "findings": int(((blue_live_report.get("summary") or {}).get("findings_count", 0) or 0)),
-            },
-        )
-        report["outcomes"]["blue_live_findings"] = int(((blue_live_report.get("summary") or {}).get("findings_count", 0) or 0))
 
-        blue_cmd = [
-            sys.executable,
-            "-u",
-            "-m",
-            BLUE_AGENT_MODULE,
-            "defend",
-            "--log",
-            str(log_sources[0]),
-            "--out",
-            str(context["run_dir"]),
-            "--run-id",
-            run_id,
-            "--target",
-            service_base_urls["site1"] if compose_mode else base_url,
-            "--targets",
-            f"site_a_sqli={service_base_urls.get('site1', base_url)}",
-            f"site_b_idor={service_base_urls.get('site2', base_url)}",
-            f"site_c_business={service_base_urls.get('site3', base_url)}",
-            "--top",
-            "6",
-            "--watch-iterations",
-            "1",
-            "--watch-interval",
-            "0.5",
-            "--unblock-on-fix",
-        ]
-
-        emit_event(events_path, {"phase": "BLUE_DETECT", "msg": "start", "state": "start"})
-        emit_event(events_path, {"phase": "BLUE_PATCH", "msg": "start", "state": "start"})
-        emit_event(events_path, {"phase": "BLUE_VERIFY", "msg": "start", "state": "start"})
-        blue_result = run_command(blue_cmd, env=blue_env, timeout=600)
-        blue_json = parse_last_json_payload(blue_result.get("stdout_raw", ""))
-        blue_result["result"] = blue_json
-        record_step("run_blue_defend", blue_result)
-        emit_event(
-            events_path,
-            {
-                "phase": "BLUE_DETECT",
-                "msg": "end",
-                "state": "end",
-                "outcome": "ok" if blue_result["ok"] else "error",
-            },
-        )
-        if not blue_result["ok"]:
+            emit_event(events_path, {"phase": "BLUE_DETECT", "msg": "start", "state": "start"})
+            emit_event(events_path, {"phase": "BLUE_PATCH", "msg": "start", "state": "start"})
+            emit_event(events_path, {"phase": "BLUE_VERIFY", "msg": "start", "state": "start"})
+            blue_result = run_command(blue_cmd, env=blue_env, timeout=600)
+            blue_json = parse_last_json_payload(blue_result.get("stdout_raw", ""))
+            blue_result["result"] = blue_json
+            record_step("run_blue_defend", blue_result)
             emit_event(
                 events_path,
-                {"phase": "BLUE_PATCH", "msg": "end", "state": "end", "outcome": "error"},
+                {
+                    "phase": "BLUE_DETECT",
+                    "msg": "end",
+                    "state": "end",
+                    "outcome": "ok" if blue_result["ok"] else "error",
+                },
+            )
+            if not blue_result["ok"]:
+                emit_event(
+                    events_path,
+                    {"phase": "BLUE_PATCH", "msg": "end", "state": "end", "outcome": "error"},
+                )
+                emit_event(
+                    events_path,
+                    {"phase": "BLUE_VERIFY", "msg": "end", "state": "end", "outcome": "error"},
+                )
+                success = False
+                return 1, report
+
+            blue_report = read_json(context["blue_report"])
+            heal_report = read_json(context["heal_report"])
+            blue_metrics = read_blue_metrics_summary(context["blue_metrics"])
+            findings_count = int((blue_report.get("summary") or {}).get("findings_count", 0) or 0)
+            memory_count = int((((blue_report.get("summary") or {}).get("memory") or {}).get("incidents_count", 0) or 0))
+            report["outcomes"]["blue_findings_count"] = findings_count
+            report["outcomes"]["blue_memory_count"] = memory_count
+
+            detect_ms = blue_metrics.get("time_to_detect_ms")
+            if isinstance(detect_ms, int):
+                report["mttd_ms"] = detect_ms
+            fix_ms = blue_metrics.get("time_to_fix_ms")
+            if isinstance(fix_ms, int):
+                report["mttr_ms"] = fix_ms
+
+            heal_section = heal_report.get("heal", {}) if isinstance(heal_report, dict) else {}
+            if not isinstance(heal_section, dict):
+                heal_section = {}
+            proof_section = heal_report.get("proof", {}) if isinstance(heal_report, dict) else {}
+            if not isinstance(proof_section, dict):
+                proof_section = {}
+            proof_before = proof_section.get("before", [])
+            proof_after = proof_section.get("after", [])
+            before_block_status = idor_status_from_proof(proof_before if isinstance(proof_before, list) else [])
+            after_fix_status = idor_status_from_proof(proof_after if isinstance(proof_after, list) else [])
+
+            report["outcomes"]["idor_after_block_status"] = before_block_status
+            report["outcomes"]["idor_after_fix_status"] = after_fix_status
+
+            verify_section = heal_section.get("verify")
+            if not isinstance(verify_section, dict):
+                verify_section = {}
+            verify_tests_passed = bool(verify_section.get("tests_passed", False))
+            proposal_count = int(heal_section.get("proposal_count", 0) or 0)
+            patched_files_count = int(heal_section.get("patched_files_count", 0) or 0)
+            verify_required = proposal_count > 0 or patched_files_count > 0
+            if verify_required:
+                blue_verify_state = "pass" if verify_tests_passed else "fail"
+                blue_verify_pass = verify_tests_passed
+            else:
+                blue_verify_state = "not_required"
+                blue_verify_pass = True
+
+            report["outcomes"]["blue_verify_state"] = blue_verify_state
+            report["outcomes"]["blue_verify_pass"] = blue_verify_pass
+
+            emit_event(
+                events_path,
+                {
+                    "phase": "BLUE_BLOCK",
+                    "msg": "end",
+                    "state": "end",
+                    "outcome": "blocked" if before_block_status in {403, 429} else "unknown",
+                    "status_code": before_block_status,
+                },
             )
             emit_event(
                 events_path,
-                {"phase": "BLUE_VERIFY", "msg": "end", "state": "end", "outcome": "error"},
+                {
+                    "phase": "BLUE_PATCH",
+                    "msg": "end",
+                    "state": "end",
+                    "outcome": "applied" if patched_files_count > 0 else "noop",
+                    "proposal_count": proposal_count,
+                    "patched_files_count": patched_files_count,
+                },
             )
-            success = False
-            return 1, report
-
-        blue_report = read_json(context["blue_report"])
-        heal_report = read_json(context["heal_report"])
-        blue_metrics = read_blue_metrics_summary(context["blue_metrics"])
-        findings_count = int((blue_report.get("summary") or {}).get("findings_count", 0) or 0)
-        memory_count = int((((blue_report.get("summary") or {}).get("memory") or {}).get("incidents_count", 0) or 0))
-        report["outcomes"]["blue_findings_count"] = findings_count
-        report["outcomes"]["blue_memory_count"] = memory_count
-
-        detect_ms = blue_metrics.get("time_to_detect_ms")
-        if isinstance(detect_ms, int):
-            report["mttd_ms"] = detect_ms
-        fix_ms = blue_metrics.get("time_to_fix_ms")
-        if isinstance(fix_ms, int):
-            report["mttr_ms"] = fix_ms
-
-        heal_section = heal_report.get("heal", {}) if isinstance(heal_report, dict) else {}
-        if not isinstance(heal_section, dict):
-            heal_section = {}
-        proof_section = heal_report.get("proof", {}) if isinstance(heal_report, dict) else {}
-        if not isinstance(proof_section, dict):
-            proof_section = {}
-        proof_before = proof_section.get("before", [])
-        proof_after = proof_section.get("after", [])
-        before_block_status = idor_status_from_proof(proof_before if isinstance(proof_before, list) else [])
-        after_fix_status = idor_status_from_proof(proof_after if isinstance(proof_after, list) else [])
-
-        report["outcomes"]["idor_after_block_status"] = before_block_status
-        report["outcomes"]["idor_after_fix_status"] = after_fix_status
-
-        verify_section = heal_section.get("verify")
-        if not isinstance(verify_section, dict):
-            verify_section = {}
-        verify_tests_passed = bool(verify_section.get("tests_passed", False))
-        proposal_count = int(heal_section.get("proposal_count", 0) or 0)
-        patched_files_count = int(heal_section.get("patched_files_count", 0) or 0)
-        verify_required = proposal_count > 0 or patched_files_count > 0
-        if verify_required:
-            blue_verify_state = "pass" if verify_tests_passed else "fail"
-            blue_verify_pass = verify_tests_passed
-        else:
-            blue_verify_state = "not_required"
-            blue_verify_pass = True
-
-        report["outcomes"]["blue_verify_state"] = blue_verify_state
-        report["outcomes"]["blue_verify_pass"] = blue_verify_pass
-
-        emit_event(
-            events_path,
-            {
-                "phase": "BLUE_BLOCK",
-                "msg": "end",
-                "state": "end",
-                "outcome": "blocked" if before_block_status in {403, 429} else "unknown",
-                "status_code": before_block_status,
-            },
-        )
-        emit_event(
-            events_path,
-            {
-                "phase": "BLUE_PATCH",
-                "msg": "end",
-                "state": "end",
-                "outcome": "applied" if patched_files_count > 0 else "noop",
-                "proposal_count": proposal_count,
-                "patched_files_count": patched_files_count,
-            },
-        )
-        emit_event(
-            events_path,
-            {
-                "phase": "BLUE_VERIFY",
-                "msg": "end",
-                "state": "end",
-                "outcome": blue_verify_state,
-                "idor_status_after_fix": after_fix_status,
-                "verify_required": verify_required,
-            },
-        )
+            emit_event(
+                events_path,
+                {
+                    "phase": "BLUE_VERIFY",
+                    "msg": "end",
+                    "state": "end",
+                    "outcome": blue_verify_state,
+                    "idor_status_after_fix": after_fix_status,
+                    "verify_required": verify_required,
+                },
+            )
 
         pytest_cmd = [sys.executable, "-m", "pytest", *pytest_args]
         emit_event(
@@ -1718,18 +2355,25 @@ def main():
         default=[],
         help="Additional pytest args, e.g. --pytest-args -q -k health",
     )
+    parser.add_argument(
+        "--run-mode",
+        default="defended",
+        help="Pipeline mode: breach (Blue off) or defended (Blue on).",
+    )
     args = parser.parse_args()
 
     requested_run_id = args.run_id or datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_id = resolve_unique_run_id(requested_run_id)
     if run_id != requested_run_id:
         print(f"[RUN_ID_REMAP] requested={requested_run_id} resolved={run_id}", flush=True)
+    run_mode = normalize_run_mode(args.run_mode)
     exit_code, report = run_pipeline(
         run_id=run_id,
         host=args.host,
         port=args.port,
         health_timeout=args.health_timeout,
         pytest_args=args.pytest_args,
+        run_mode=run_mode,
         no_build=args.no_build,
     )
 
@@ -1742,7 +2386,11 @@ def main():
         report["validation_error"] = str(exc)
         exit_code = 1
 
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    report_json = json.dumps(report, ensure_ascii=False, indent=2)
+    report_path.write_text(report_json, encoding="utf-8")
+    mode_report_value = str(report.get("paths", {}).get("mode_report") or "").strip()
+    if mode_report_value:
+        Path(mode_report_value).write_text(report_json, encoding="utf-8")
     events_path = Path(report["paths"].get("events", LOGS_DIR / f"run_{run_id}" / "events.jsonl"))
     emit_event(
         events_path,
@@ -1763,6 +2411,21 @@ def main():
             "exit_code": exit_code,
         },
     )
+
+    metrics_payload = build_run_metrics(report, run_mode)
+    metrics_filename = "breach_metrics.json" if run_mode == "breach" else "defense_metrics.json"
+    metrics_path = REPORTS_DIR / metrics_filename
+    metrics_path.write_text(json.dumps(metrics_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    breach_metrics = read_json(REPORTS_DIR / "breach_metrics.json")
+    defended_metrics = read_json(REPORTS_DIR / "defense_metrics.json")
+    comparison_summary = build_comparison_summary(
+        breach_metrics if breach_metrics else None,
+        defended_metrics if defended_metrics else None,
+    )
+    comparison_path = REPORTS_DIR / "breach_vs_defended_summary.json"
+    comparison_path.write_text(json.dumps(comparison_summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    _print_summary_table(comparison_summary)
 
     summary = {
         "schema_version": SCHEMA_VERSION,

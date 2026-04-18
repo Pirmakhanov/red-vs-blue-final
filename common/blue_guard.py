@@ -45,6 +45,10 @@ def _guard_enabled() -> bool:
     return os.getenv("BLUE_GUARD_ENABLE", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 
+def guard_enabled() -> bool:
+    return _guard_enabled()
+
+
 def _to_iso_from_epoch(epoch: int | None) -> str | None:
     if not epoch:
         return None

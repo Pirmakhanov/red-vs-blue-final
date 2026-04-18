@@ -151,6 +151,10 @@ def _prefers_html() -> bool:
     return "text/html" in accept.lower()
 
 
+def _inline_guard_enabled() -> bool:
+    return os.environ.get("INLINE_GUARD_ENABLED", "true").lower() == "true"
+
+
 def _idor_signature(user_id: str | None, pid: int) -> str:
     return f"idor_context|{SITE_NAME}|/profile/{pid}|actor:{user_id or 'anonymous'}|object:{pid}"
 
@@ -236,7 +240,8 @@ def profile_view(pid: int):
         return jsonify({"ok": False, "error": "not_found"}), 404
 
     owner_match = str(user_id) == str(profile.owner_id)
-    if os.getenv("BLUE_IDOR_ENFORCE", "1") == "1" and owner_match is False:
+    inline_guard_enabled = _inline_guard_enabled()
+    if inline_guard_enabled and os.getenv("BLUE_IDOR_ENFORCE", "1") == "1" and owner_match is False:
         incident = remember_incident(
             request=request,
             attack_type="idor_context",

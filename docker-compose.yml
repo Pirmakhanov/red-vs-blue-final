@@ -23,6 +23,9 @@ services:
       SITE_LOG_PATH: /workspace/logs/run_${RUN_ID:-manual}/server_site1.log
       BLUE_BLOCKS_PATH: /workspace/logs/run_${RUN_ID:-manual}/blocks.json
       BLUE_MEMORY_PATH: /workspace/logs/run_${RUN_ID:-manual}/attack_memory.json
+      BLUE_GUARD_ENABLE: ${BLUE_GUARD_ENABLE:-1}
+      INLINE_GUARD_ENABLED: ${INLINE_GUARD_ENABLED:-true}
+      BLUE_IDOR_ENFORCE: ${BLUE_IDOR_ENFORCE:-1}
     ports:
       - "5001:5000"
     volumes:
@@ -53,6 +56,9 @@ services:
       SITE_LOG_PATH: /workspace/logs/run_${RUN_ID:-manual}/server_site2.log
       BLUE_BLOCKS_PATH: /workspace/logs/run_${RUN_ID:-manual}/blocks.json
       BLUE_MEMORY_PATH: /workspace/logs/run_${RUN_ID:-manual}/attack_memory.json
+      BLUE_GUARD_ENABLE: ${BLUE_GUARD_ENABLE:-1}
+      INLINE_GUARD_ENABLED: ${INLINE_GUARD_ENABLED:-true}
+      BLUE_IDOR_ENFORCE: ${BLUE_IDOR_ENFORCE:-1}
     ports:
       - "5002:5000"
     volumes:
@@ -83,6 +89,9 @@ services:
       SITE_LOG_PATH: /workspace/logs/run_${RUN_ID:-manual}/server_site3.log
       BLUE_BLOCKS_PATH: /workspace/logs/run_${RUN_ID:-manual}/blocks.json
       BLUE_MEMORY_PATH: /workspace/logs/run_${RUN_ID:-manual}/attack_memory.json
+      BLUE_GUARD_ENABLE: ${BLUE_GUARD_ENABLE:-1}
+      INLINE_GUARD_ENABLED: ${INLINE_GUARD_ENABLED:-true}
+      BLUE_IDOR_ENFORCE: ${BLUE_IDOR_ENFORCE:-1}
     ports:
       - "5003:5000"
     volumes:

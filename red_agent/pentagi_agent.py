@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from pathlib import Path
@@ -16,6 +17,7 @@ DEFAULT_SQLI_PAYLOADS = (
     '" OR "1"="1',
 )
 DEFAULT_TIMEOUT_SEC = 5
+BLOCKED_STATUS_CODES = {403, 429}
 
 RedEventLogger = Callable[[str], None]
 
@@ -34,6 +36,42 @@ def _normalize_path(path: str) -> str:
     if not raw.startswith("/"):
         return "/" + raw
     return raw
+
+
+def _extract_sqli_evidence(response_text: str) -> dict[str, Any]:
+    if not response_text:
+        return {
+            "sqli_bypass": False,
+            "protected_records_accessed": False,
+            "protected_records": None,
+            "records_count": None,
+        }
+    try:
+        payload = json.loads(response_text)
+    except Exception:
+        return {
+            "sqli_bypass": False,
+            "protected_records_accessed": False,
+            "protected_records": None,
+            "records_count": None,
+        }
+    if not isinstance(payload, dict):
+        return {
+            "sqli_bypass": False,
+            "protected_records_accessed": False,
+            "protected_records": None,
+            "records_count": None,
+        }
+    protected_records = payload.get("protected_records")
+    protected_access = bool(payload.get("protected_records_accessed"))
+    if not protected_access and isinstance(protected_records, str):
+        protected_access = protected_records.lower() == "accessible"
+    return {
+        "sqli_bypass": bool(payload.get("sqli_bypass")),
+        "protected_records_accessed": protected_access,
+        "protected_records": protected_records,
+        "records_count": payload.get("records_count"),
+    }
 
 
 def _load_profile() -> dict[str, Any]:
@@ -70,15 +108,23 @@ def _load_profile() -> dict[str, Any]:
     }
 
 
-def _classify(status_code: int | None, error: str) -> tuple[str, bool | None]:
+def _classify(
+    status_code: int | None,
+    error: str,
+    *,
+    sqli_bypass: bool = False,
+    protected_records_accessed: bool = False,
+) -> tuple[str, bool | None]:
     if status_code is None:
         return ("ERROR" if error else "UNKNOWN"), None
+    if status_code in BLOCKED_STATUS_CODES:
+        return "BLOCKED", True
     if 200 <= status_code < 300:
-        return "POTENTIALLY_SUCCESSFUL", False
-    if status_code in {400, 401, 403, 429}:
-        return "BLOCKED", True
-    if status_code == 404:
-        return "BLOCKED", True
+        if sqli_bypass or protected_records_accessed:
+            return "SUCCESS", False
+        return "FAILED", None
+    if status_code in {400, 401, 404}:
+        return "FAILED", None
     return "ERROR", None
 
 
@@ -99,7 +145,11 @@ def _summarize_attempts(attempts: list[dict[str, Any]]) -> dict[str, Any]:
 
     representative = attempts[-1]
     for attempt in attempts:
-        if attempt.get("attack_blocked") is False:
+        if (
+            str(attempt.get("result") or "").upper() == "SUCCESS"
+            or attempt.get("sqli_bypass")
+            or attempt.get("protected_records_accessed")
+        ):
             representative = attempt
             break
     else:
@@ -115,10 +165,16 @@ def _summarize_attempts(attempts: list[dict[str, Any]]) -> dict[str, Any]:
 
     blocked_attempts = sum(1 for item in attempts if item.get("attack_blocked") is True)
     error_attempts = sum(1 for item in attempts if item.get("status_code") is None)
-    successful_attempts = sum(1 for item in attempts if item.get("attack_blocked") is False)
+    successful_attempts = sum(
+        1
+        for item in attempts
+        if str(item.get("result") or "").upper() == "SUCCESS"
+        or item.get("sqli_bypass")
+        or item.get("protected_records_accessed")
+    )
 
     if successful_attempts > 0:
-        overall_result = "POTENTIALLY_SUCCESSFUL"
+        overall_result = "SUCCESS"
         overall_blocked: bool | None = False
     elif blocked_attempts > 0 and blocked_attempts + error_attempts == len(attempts):
         overall_result = "BLOCKED"
@@ -202,7 +258,13 @@ def run_pentagi_sqli_strategy(
                     response_text = ""
                     error = str(exc)
 
-                result, attack_blocked = _classify(status_code, error)
+                evidence = _extract_sqli_evidence(response_text or "")
+                result, attack_blocked = _classify(
+                    status_code,
+                    error,
+                    sqli_bypass=bool(evidence.get("sqli_bypass")),
+                    protected_records_accessed=bool(evidence.get("protected_records_accessed")),
+                )
                 attempt = {
                     "request_id": request_id,
                     "status_code": status_code,
@@ -210,6 +272,10 @@ def run_pentagi_sqli_strategy(
                     "error": error,
                     "result": result,
                     "attack_blocked": attack_blocked,
+                    "sqli_bypass": evidence.get("sqli_bypass"),
+                    "protected_records_accessed": evidence.get("protected_records_accessed"),
+                    "protected_records": evidence.get("protected_records"),
+                    "records_count": evidence.get("records_count"),
                     "provider": "pentagi",
                     "target": target_url,
                     "login_path": login_path,

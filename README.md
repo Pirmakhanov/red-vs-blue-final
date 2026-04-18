@@ -121,6 +121,10 @@ Fast repeat demo run (reuse existing Docker images):
 python run_all.py --no-build
 ```
 
+Inline guard flag:
+- Default `INLINE_GUARD_ENABLED=true`: site-level inline guard remains active in every demo site and behavior matches legacy runs.
+- Set `INLINE_GUARD_ENABLED=false` before `docker compose up` to let Red exploit the vulnerable code paths for a more honest Red vs Blue contest while Blue still learns from logs.
+
 Control Center supports:
 - `Red provider`: `legacy` or `pentagi`
 - `Blue AI provider`: `ollama`, `stub`, or `openai`
