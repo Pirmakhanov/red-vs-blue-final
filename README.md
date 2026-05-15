@@ -142,37 +142,43 @@ python -m pytest -q
 ---
 
 ## 📁 Структура проекта
-red-vs-blue-final/
-├── red_agent/
-│   ├── autonomous_runner.py        # LLM tool-use loop
-│   ├── tools.py                    # http_request, declare_success, give_up
-│   └── assets/red_autonomous_prompt.md
-├── blue_agent/
-│   ├── autonomous_runner.py        # LLM autonomous loop
-│   ├── tools/autonomous.py         # block, note_pattern, do_nothing
-│   ├── log_reader.py
-│   ├── log_scanner.py
-│   ├── safe_execution.py
-│   ├── state_storage.py
-│   └── assets/blue_autonomous_prompt.md
-├── common/
-│   ├── realtime_orchestrator.py    # параллельный запуск Red+Blue
-│   ├── tool_loop.py                # LLM tool-use контракт
-│   ├── ollama_client.py            # Ollama + Groq клиент
-│   ├── incident_memory.py          # память между раундами
-│   └── blue_guard.py
-├── sites/
-│   ├── site_a_sqli/                # Flask + SQLi уязвимость
-│   ├── site_b_idor/                # Flask + IDOR уязвимость
-│   └── site_c_business/            # Flask + Business Logic уязвимость
-├── scripts/
-│   ├── run_autonomous_round.py     # запуск одного раунда
-│   └── run_all_rounds.py           # запуск всех трёх
-├── tests/                          # 60 автотестов
-├── configs/site_briefings.yaml
-├── schemas/agent_tools.schema.json
-├── control_center_v2.py            # Flet GUI
-└── docker-compose.yml
+
+    red-vs-blue-final/
+    ├── red_agent/
+    │   ├── autonomous_runner.py        # LLM tool-use loop
+    │   ├── tools.py                    # http_request, declare_success, give_up
+    │   └── assets/
+    │       └── red_autonomous_prompt.md
+    ├── blue_agent/
+    │   ├── autonomous_runner.py        # LLM autonomous loop
+    │   ├── tools/
+    │   │   └── autonomous.py          # block, note_pattern, do_nothing
+    │   ├── log_reader.py
+    │   ├── log_scanner.py
+    │   ├── safe_execution.py
+    │   ├── state_storage.py
+    │   └── assets/
+    │       └── blue_autonomous_prompt.md
+    ├── common/
+    │   ├── realtime_orchestrator.py    # параллельный запуск Red+Blue
+    │   ├── tool_loop.py                # LLM tool-use контракт
+    │   ├── ollama_client.py            # Ollama + Groq клиент
+    │   ├── incident_memory.py          # память между раундами
+    │   └── blue_guard.py
+    ├── sites/
+    │   ├── site_a_sqli/               # Flask + SQLi уязвимость
+    │   ├── site_b_idor/               # Flask + IDOR уязвимость
+    │   └── site_c_business/           # Flask + Business Logic уязвимость
+    ├── scripts/
+    │   ├── run_autonomous_round.py    # запуск одного раунда
+    │   └── run_all_rounds.py          # запуск всех трёх
+    ├── tests/                         # 60 автотестов
+    ├── configs/
+    │   └── site_briefings.yaml
+    ├── schemas/
+    │   └── agent_tools.schema.json
+    ├── control_center_v2.py           # Flet GUI
+    └── docker-compose.yml
 ---
 
 ## 👥 Авторы
