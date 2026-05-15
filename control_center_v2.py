@@ -36,6 +36,8 @@ SITE_META = {
     "site2": {"icon": "👤", "name": "IDOR", "desc": "Доступ к чужим данным", "port": "5002"},
     "site3": {"icon": "🎫", "name": "Business Logic", "desc": "Повтор купона", "port": "5003"},
 }
+SITE_ORDER = ("site1", "site2", "site3")
+DEFAULT_MODEL = "llama3.1:8b"
 def now_run_id(suffix: str) -> str:
     return datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{suffix}"
 def python_executable() -> str:
@@ -155,13 +157,18 @@ def main(page: ft.Page):
     ui_lock = threading.RLock()
     sites = load_sites()
     default_provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower() or "ollama"
-    default_model = os.getenv("GROQ_MODEL" if default_provider == "groq" else "OLLAMA_MODEL", "")
+    default_provider = default_provider if default_provider in {"ollama", "groq"} else "ollama"
+    user_prefs: dict[str, str] = {
+        "provider": default_provider,
+        "model": DEFAULT_MODEL,
+    }
     state: dict[str, Any] = {
         "screen": "start",
         "selected_site": "site1",
         "settings_open": False,
-        "provider": default_provider if default_provider in {"ollama", "groq"} else "ollama",
-        "model": default_model,
+        "provider": user_prefs["provider"],
+        "model": user_prefs["model"],
+        "user_prefs": user_prefs,
         "running": False,
         "terminating": False,
         "is_tournament": False,
@@ -171,10 +178,15 @@ def main(page: ft.Page):
         "process": None,
         "start_time": None,
         "elapsed": "0:00",
+        "last_timeline_event_at": 0.0,
+        "loading_dots": 0,
         "timeline": [],
         "console": [],
         "current_site": "",
         "site_rounds": {},
+        "campaign_status": {site_id: "waiting" for site_id in SITE_ORDER},
+        "campaign_started_sites": set(),
+        "campaign_finished_sites": set(),
         "round_completed": False,
         "rounds_finished": 0,
         "winner": "",
@@ -190,6 +202,9 @@ def main(page: ft.Page):
         state["timeline"] = []
         state["console"] = []
         state["site_rounds"] = {}
+        state["campaign_status"] = {site_id: "waiting" for site_id in SITE_ORDER}
+        state["campaign_started_sites"] = set()
+        state["campaign_finished_sites"] = set()
         state["round_completed"] = False
         state["rounds_finished"] = 0
         state["winner"] = ""
@@ -202,6 +217,8 @@ def main(page: ft.Page):
             "requests": 0,
             "findings": 0,
             "success": False,
+            "accepted_success": False,
+            "final_tool": "",
             "vuln": "—",
             "final": "",
         }
@@ -226,6 +243,72 @@ def main(page: ft.Page):
         if summary.strip() == "No prior incidents recorded.":
             summary = "Память пуста — Blue начнёт с нуля"
         return len(signatures), summary
+    def current_provider() -> str:
+        provider = str(user_prefs.get("provider") or state.get("provider") or "ollama").strip().lower()
+        return provider if provider in {"ollama", "groq"} else "ollama"
+    def current_model() -> str:
+        model = str(user_prefs.get("model") or state.get("model") or "")
+        return model or DEFAULT_MODEL
+    def set_model(value: str) -> None:
+        user_prefs["model"] = str(value or "")
+        state["model"] = user_prefs["model"]
+    def sync_prefs_to_state() -> None:
+        state["provider"] = current_provider()
+        state["model"] = current_model()
+    def site_index(site_id: str) -> int:
+        try:
+            return SITE_ORDER.index(site_id) + 1
+        except ValueError:
+            return 1
+    def round_title(site_id: str, *, with_desc: bool = True) -> str:
+        meta = SITE_META.get(site_id, SITE_META["site1"])
+        title = f"Раунд {site_index(site_id)}/3: {meta['name']}"
+        return f"{title} ({meta['desc'].lower()})" if with_desc else title
+    def current_campaign_site() -> str:
+        current = str(state.get("current_site") or "")
+        if current in SITE_ORDER:
+            return current
+        for site_id in SITE_ORDER:
+            if state["campaign_status"].get(site_id) != "finished":
+                return site_id
+        return SITE_ORDER[-1]
+    def campaign_score() -> tuple[int, int]:
+        red_wins = 0
+        blue_wins = 0
+        for site_id in SITE_ORDER:
+            if state["campaign_status"].get(site_id) != "finished":
+                continue
+            if state["site_rounds"].get(site_id, {}).get("red_success"):
+                red_wins += 1
+            else:
+                blue_wins += 1
+        return red_wins, blue_wins
+    def campaign_score_text() -> str:
+        red_wins, blue_wins = campaign_score()
+        return f"Общий счёт: Red {red_wins} — {blue_wins} Blue"
+    def battle_timeline_title() -> str:
+        if state.get("is_tournament"):
+            return f"⚡ Live Timeline — {round_title(current_campaign_site())}"
+        site_id = str(state.get("current_site") or state.get("selected_site") or "site1")
+        meta = SITE_META.get(site_id, SITE_META["site1"])
+        return f"⚡ Live Timeline — {meta['name']} ({meta['desc'].lower()})"
+    def update_loading_indicator() -> None:
+        loading_text = ui_refs.get("loading_text")
+        if loading_text is None:
+            return
+        last_event = float(state.get("last_timeline_event_at") or state.get("start_time") or time.time())
+        waiting = (
+            state["screen"] == "battle"
+            and state["running"]
+            and not state["round_completed"]
+            and time.time() - last_event >= 2.0
+        )
+        loading_text.visible = waiting
+        if not waiting:
+            return
+        state["loading_dots"] = (int(state.get("loading_dots") or 0) + 1) % 3
+        dots = "." * (int(state["loading_dots"]) + 1)
+        loading_text.value = f"Ожидание ответа ИИ {dots}"
     def render() -> None:
         with ui_lock:
             page.controls.clear()
@@ -258,21 +341,21 @@ def main(page: ft.Page):
     def build_start_screen() -> ft.Control:
         sig_count, summary = memory_data()
         provider_dropdown = ft.Dropdown(
-            value=state["provider"],
+            value=current_provider(),
             options=[dropdown_option("ollama"), dropdown_option("groq")],
             width=180,
         )
         provider_dropdown.on_change = lambda e: set_provider(str(e.control.value))
         model_field = ft.TextField(
-            value=state["model"],
-            hint_text="модель из env",
+            value=current_model(),
+            hint_text=DEFAULT_MODEL,
             width=340,
-            on_change=lambda e: state.__setitem__("model", str(e.control.value or "")),
             border_color=BORDER,
             focused_border_color=SELECTED,
             bgcolor="#0b1321",
             color=TEXT,
         )
+        model_field.on_change = lambda e: set_model(str(e.control.value or ""))
         settings_body = ft.Container(
             visible=state["settings_open"],
             padding=14,
@@ -283,9 +366,9 @@ def main(page: ft.Page):
                 [
                     ft.Row(
                         [
-                            ft.Text("Provider", color=MUTED, size=13, width=90),
+                            ft.Text("Провайдер", color=MUTED, size=13, width=90),
                             provider_dropdown,
-                            ft.Text("Model", color=MUTED, size=13, width=60),
+                            ft.Text("Модель", color=MUTED, size=13, width=60),
                             model_field,
                         ],
                         spacing=12,
@@ -371,10 +454,13 @@ def main(page: ft.Page):
         )
     def timeline_row(item: dict[str, Any]) -> ft.Container:
         agent = str(item.get("agent") or "")
-        color = RED if agent == "red" else BLUE if agent == "blue" else SELECTED
-        bg = "#1a0f0f" if agent == "red" else "#0f0f1a" if agent == "blue" else "#10190f"
+        color = str(item.get("color") or (RED if agent == "red" else BLUE if agent == "blue" else SELECTED))
+        bg = str(item.get("bg") or ("#1a0f0f" if agent == "red" else "#0f0f1a" if agent == "blue" else "#10190f"))
         icon = "🔴" if agent == "red" else "🔵" if agent == "blue" else "⚙"
-        line = f"[{item.get('time')}] {icon} turn={item.get('turn')} tool={item.get('tool')} {item.get('result')}"
+        if agent == "system":
+            line = f"[{item.get('time')}] {item.get('result')}"
+        else:
+            line = f"[{item.get('time')}] {icon} turn={item.get('turn')} tool={item.get('tool')} {item.get('result')}"
         return ft.Container(
             padding=10,
             border_radius=12,
@@ -382,10 +468,63 @@ def main(page: ft.Page):
             border=ft.border.all(1, color),
             content=ft.Text(short(line, 190), size=12, color=TEXT, font_family="Consolas"),
         )
+    def campaign_round_card(site_id: str) -> ft.Container:
+        status = str(state["campaign_status"].get(site_id) or "waiting")
+        meta = SITE_META[site_id]
+        site_data = state["site_rounds"].get(site_id, {})
+        status_labels = {"waiting": "ожидает", "running": "идёт", "finished": "завершён"}
+        status_icons = {"waiting": "○", "running": "▶", "finished": "✔"}
+        if status == "finished":
+            color = RED if site_data.get("red_success") else BLUE
+            winner = "Red" if site_data.get("red_success") else "Blue"
+            status_text = f"{status_labels[status]} — {winner}"
+        elif status == "running":
+            color = SELECTED
+            status_text = status_labels[status]
+        else:
+            color = MUTED
+            status_text = status_labels[status]
+        return ft.Container(
+            expand=True,
+            padding=10,
+            border_radius=14,
+            bgcolor="#0b1321",
+            border=ft.border.all(1, color),
+            content=ft.Column(
+                [
+                    ft.Text(f"{status_icons.get(status, '○')} Раунд {site_index(site_id)}: {meta['name']}", size=13, weight=ft.FontWeight.BOLD, color=TEXT),
+                    ft.Text(status_text, size=12, color=color),
+                ],
+                spacing=4,
+            ),
+        )
+    def campaign_progress_panel() -> ft.Control:
+        if not state["is_tournament"]:
+            return ft.Container(visible=False)
+        return ft.Container(
+            padding=12,
+            border_radius=18,
+            bgcolor=CARD,
+            border=ft.border.all(1, BORDER),
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Text("Кампания: все 3 раунда", size=15, weight=ft.FontWeight.BOLD, color=TEXT),
+                            ft.Container(expand=True),
+                            ft.Text(campaign_score_text(), size=14, color=SELECTED),
+                        ],
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Row([campaign_round_card(site_id) for site_id in SITE_ORDER], spacing=10),
+                ],
+                spacing=10,
+            ),
+        )
     def completion_banner() -> ft.Control:
         if not state["round_completed"]:
             return ft.Container(visible=False)
-        red_won = state.get("winner") == "red"
+        red_won = state.get("winner") == "red" if state["is_tournament"] else red_accepted_success()
         color = RED if red_won else SELECTED
         text = "🔴 Раунд завершён — Red победил!" if red_won else "✅ Раунд завершён — Blue победил!"
         return ft.Container(
@@ -398,11 +537,14 @@ def main(page: ft.Page):
     def build_battle_screen() -> ft.Control:
         red_state = state["red"]
         blue_state = state["blue"]
-        timer_text = ft.Text(f"⏱ {state['elapsed']}", size=18, color=SELECTED)
+        timer_text = ft.Text(f"Модель: {current_model()}   ⏱ {state['elapsed']}", size=18, color=SELECTED)
         ui_refs["timer_text"] = timer_text
         timeline_view = ft.ListView(expand=True, spacing=8, auto_scroll=True)
         timeline_view.controls.extend(timeline_row(item) for item in state["timeline"][-120:])
         ui_refs["timeline_view"] = timeline_view
+        loading_text = ft.Text("", size=12, color=MUTED, font_family="Consolas", visible=False)
+        ui_refs["loading_text"] = loading_text
+        update_loading_indicator()
         red_fields = [
             ("Turn", f"{red_state['turn']}/15"),
             ("Последнее действие", str(red_state["last_tool"])),
@@ -423,7 +565,7 @@ def main(page: ft.Page):
             if state["round_completed"]
             else ft.Text("Останавливается...", size=13, color=ERROR)
             if state["terminating"]
-            else make_button("Остановить раунд", lambda _e: cancel_run(), primary=False)
+            else make_button("Остановить кампанию" if state["is_tournament"] else "Остановить раунд", lambda _e: cancel_run(), primary=False)
         )
         return ft.Column(
             [
@@ -435,6 +577,7 @@ def main(page: ft.Page):
                     ],
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
+                campaign_progress_panel(),
                 ft.Row(
                     [
                         build_stat_card("🔴 RED Agent", RED, red_fields, red_state["turn"] / 15),
@@ -446,9 +589,17 @@ def main(page: ft.Page):
                             border=ft.border.all(1, BORDER),
                             content=ft.Column(
                                 [
-                                    ft.Text("⚡ Live Timeline", size=20, weight=ft.FontWeight.BOLD, color=TEXT),
+                                    ft.Row(
+                                        [
+                                            ft.Text(battle_timeline_title(), size=20, weight=ft.FontWeight.BOLD, color=TEXT),
+                                            ft.Container(expand=True),
+                                            ft.Text("Режим: все раунды", size=12, color=MUTED, visible=state["is_tournament"]),
+                                        ],
+                                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                    ),
                                     completion_banner(),
                                     ft.Container(content=timeline_view, height=500),
+                                    loading_text,
                                 ],
                                 spacing=12,
                             ),
@@ -579,10 +730,11 @@ def main(page: ft.Page):
         render()
     def set_provider(provider: str) -> None:
         provider = provider if provider in {"ollama", "groq"} else "ollama"
+        user_prefs["provider"] = provider
         state["provider"] = provider
-        env_name = "GROQ_MODEL" if provider == "groq" else "OLLAMA_MODEL"
-        if not str(state.get("model") or "").strip():
-            state["model"] = os.getenv(env_name, "")
+        if not str(user_prefs.get("model") or "").strip():
+            user_prefs["model"] = DEFAULT_MODEL
+            state["model"] = DEFAULT_MODEL
         render()
     def toggle_settings() -> None:
         state["settings_open"] = not state["settings_open"]
@@ -598,6 +750,7 @@ def main(page: ft.Page):
     def launch(all_sites: bool) -> None:
         if state["running"]:
             return
+        sync_prefs_to_state()
         reset_agents()
         while True:
             try:
@@ -608,8 +761,11 @@ def main(page: ft.Page):
         state["running"] = True
         state["terminating"] = False
         state["is_tournament"] = all_sites
+        state["current_site"] = SITE_ORDER[0] if all_sites else str(state["selected_site"])
         state["error"] = ""
         state["start_time"] = time.time()
+        state["last_timeline_event_at"] = state["start_time"]
+        state["loading_dots"] = 0
         run_id = now_run_id("all" if all_sites else str(state["selected_site"]))
         state["run_id"] = run_id
         state["run_dir"] = LOGS_DIR / f"run_{run_id}"
@@ -630,11 +786,11 @@ def main(page: ft.Page):
             "--logs-dir",
             str(LOGS_DIR),
             "--provider",
-            str(state["provider"]),
+            current_provider(),
             "--inline-guard",
             "false",
         ]
-        model = str(state.get("model") or "").strip()
+        model = current_model()
         if model:
             cmd.extend(["--model", model])
         if not all_sites:
@@ -642,11 +798,12 @@ def main(page: ft.Page):
         return cmd
     def run_subprocess(all_sites: bool) -> None:
         env = os.environ.copy()
-        env["LLM_PROVIDER"] = str(state["provider"])
+        provider = current_provider()
+        env["LLM_PROVIDER"] = provider
         env["INLINE_GUARD_ENABLED"] = "false"
-        model = str(state.get("model") or "").strip()
+        model = current_model()
         if model:
-            env["GROQ_MODEL" if state["provider"] == "groq" else "OLLAMA_MODEL"] = model
+            env["GROQ_MODEL" if provider == "groq" else "OLLAMA_MODEL"] = model
         try:
             process = subprocess.Popen(
                 command_for_run(all_sites),
@@ -750,6 +907,7 @@ def main(page: ft.Page):
                 except queue.Empty:
                     break
                 process_ui_message(message)
+            update_loading_indicator()
             page.update()
             if not state["running"] and event_queue.empty() and state["round_completed"]:
                 break
@@ -761,7 +919,7 @@ def main(page: ft.Page):
             state["elapsed"] = f"{elapsed // 60}:{elapsed % 60:02d}"
             timer_text = ui_refs.get("timer_text")
             if timer_text is not None:
-                timer_text.value = f"⏱ {state['elapsed']}"
+                timer_text.value = f"Модель: {current_model()}   ⏱ {state['elapsed']}"
             return
         if kind == "turn":
             fields = message.get("fields") if isinstance(message.get("fields"), dict) else {}
@@ -789,30 +947,55 @@ def main(page: ft.Page):
         load_artifacts()
         if state["screen"] == "battle" and not state["round_completed"]:
             if state["is_tournament"]:
-                red_wins = sum(1 for item in state["site_rounds"].values() if item.get("red_success"))
-                blue_wins = len(state["site_rounds"]) - red_wins
+                red_wins, blue_wins = campaign_score()
                 state["winner"] = "red" if red_wins > blue_wins else "blue"
             else:
-                state["winner"] = "red" if state["red"].get("success") else "blue"
+                state["winner"] = "red" if red_accepted_success() else "blue"
             state["round_completed"] = True
         render()
+    def add_system_timeline(message: str, *, color: str = SELECTED, bg: str = "#10190f") -> None:
+        state["timeline"].append(
+            {
+                "time": datetime.now().strftime("%H:%M:%S"),
+                "agent": "system",
+                "turn": "",
+                "tool": "system",
+                "result": message,
+                "color": color,
+                "bg": bg,
+            }
+        )
+        state["last_timeline_event_at"] = time.time()
     def handle_event(payload: dict[str, Any]) -> None:
         event = str(payload.get("event") or "").strip().upper()
         detail = str(payload.get("detail") or "")
         fields = parse_detail(detail)
         if event == "ROUND_START":
-            state["current_site"] = fields.get("site", state.get("selected_site", "site1"))
-            state["site_rounds"].setdefault(state["current_site"], {"red_success": False, "blue_blocks": 0})
+            site_id = fields.get("site", state.get("selected_site", "site1"))
+            state["current_site"] = site_id
+            state["site_rounds"].setdefault(site_id, {"red_success": False, "blue_blocks": 0})
+            if state["is_tournament"]:
+                state["campaign_status"][site_id] = "running"
+                started_sites = state["campaign_started_sites"]
+                if site_id not in started_sites:
+                    started_sites.add(site_id)
+                    add_system_timeline(f"▶ {round_title(site_id, with_desc=False)} начат", color=SELECTED, bg="#10190f")
         elif event == "RED_TURN":
             apply_turn("red", payload, fields)
         elif event == "BLUE_TURN":
             apply_turn("blue", payload, fields)
         elif event == "RED_RESULT":
-            state["red"]["success"] = fields.get("success") == "True"
+            backend_success = fields.get("success") == "True"
+            if state["is_tournament"]:
+                state["red"]["accepted_success"] = backend_success
+                state["red"]["success"] = backend_success
+            else:
+                state["red"]["accepted_success"] = bool(state["red"].get("accepted_success") or backend_success)
+                state["red"]["success"] = bool(state["red"].get("accepted_success"))
             state["red"]["vuln"] = fields.get("vuln") or "—"
             state["red"]["final"] = detail
             site = str(state.get("current_site") or state["selected_site"])
-            state["site_rounds"].setdefault(site, {})["red_success"] = state["red"]["success"]
+            state["site_rounds"].setdefault(site, {})["red_success"] = backend_success if state["is_tournament"] else state["red"]["success"]
         elif event == "BLUE_RESULT":
             state["blue"]["blocks"] = int(fields.get("blocks") or state["blue"]["blocks"] or 0)
             state["blue"]["patterns"] = int(fields.get("patterns") or state["blue"]["patterns"] or 0)
@@ -834,10 +1017,35 @@ def main(page: ft.Page):
         if index < len(rows):
             state["access_index"] = index + 1
         return str(row.get("url") or row.get("path") or "")
+    def declare_success_rejected(result: str) -> bool:
+        lowered = str(result or "").lower()
+        rejected_markers = (
+            "blocked_before_success",
+            "evidence_not_supported",
+            "accepted: false",
+            '"accepted": false',
+            '"accepted":false',
+            "'accepted': false",
+            "accepted=false",
+            "error",
+        )
+        return any(marker in lowered for marker in rejected_markers)
+    def declare_success_accepted(result: str) -> bool:
+        lowered = str(result or "").lower()
+        accepted_markers = ("accepted: true", '"accepted": true', '"accepted":true', "'accepted': true", "accepted=true")
+        return any(marker in lowered for marker in accepted_markers) and not declare_success_rejected(result)
+    def red_accepted_success() -> bool:
+        return bool(state["red"].get("accepted_success") or state["red"].get("success"))
     def compact_turn_result(tool: str, result: str) -> str:
         lowered = str(result or "").lower()
         if "blocked_by_blue" in lowered:
             return "→ 403 заблокирован!"
+        if tool == "declare_success":
+            if declare_success_rejected(result):
+                return "❌ Успех отклонён (заблокирован)"
+            if declare_success_accepted(result):
+                return "✅ Red победил!"
+            return "❌ Успех отклонён (заблокирован)"
         if tool == "http_request":
             status = result_field(result, "status") or "?"
             url = result_field(result, "url") or next_access_url()
@@ -851,20 +1059,35 @@ def main(page: ft.Page):
             return "📝 заметка"
         if tool == "do_nothing":
             return "⏸ наблюдение"
-        if tool == "declare_success":
-            return "🏁 Red заявил успех"
         return short(result, 70)
+    def turn_style(agent: str, tool: str, result: str) -> dict[str, str]:
+        if agent == "red" and tool == "declare_success":
+            if declare_success_accepted(result):
+                return {"bg": "#0f1a13", "color": SELECTED}
+            return {"bg": "#1a0f0f", "color": ERROR}
+        return {}
     def finish_round(fields: dict[str, str]) -> None:
         state["rounds_finished"] = int(state.get("rounds_finished") or 0) + 1
+        if state["is_tournament"]:
+            site_id = current_campaign_site()
+            site_data = state["site_rounds"].setdefault(site_id, {})
+            if "red_success" not in site_data:
+                site_data["red_success"] = fields.get("red") == "win"
+            state["campaign_status"][site_id] = "finished"
+            finished_sites = state["campaign_finished_sites"]
+            if site_id not in finished_sites:
+                finished_sites.add(site_id)
+                winner = "Red" if site_data.get("red_success") else "Blue"
+                color = RED if site_data.get("red_success") else BLUE
+                add_system_timeline(f"✔ {round_title(site_id, with_desc=False)} завершён — {winner} победил", color=color, bg="#10190f")
         is_final_round = not state["is_tournament"] or state["rounds_finished"] >= 3
         if not is_final_round:
             return
         if state["is_tournament"]:
-            red_wins = sum(1 for item in state["site_rounds"].values() if item.get("red_success"))
-            blue_wins = len(state["site_rounds"]) - red_wins
+            red_wins, blue_wins = campaign_score()
             state["winner"] = "red" if red_wins > blue_wins else "blue"
         else:
-            state["winner"] = "red" if fields.get("red") == "win" else "blue"
+            state["winner"] = "red" if red_accepted_success() else "blue"
         state["round_completed"] = True
     def apply_turn(agent: str, payload: dict[str, Any], fields: dict[str, str]) -> None:
         turn = int(fields.get("turn") or 0)
@@ -882,10 +1105,22 @@ def main(page: ft.Page):
         agent_state["last_tool"] = tool
         agent_state["last_result"] = display_result
         if agent == "red":
+            agent_state["final_tool"] = tool
             if tool == "http_request":
                 agent_state["requests"] += 1
             if tool == "declare_success":
-                agent_state["findings"] = max(1, int(agent_state["findings"]))
+                accepted = declare_success_accepted(result)
+                rejected = declare_success_rejected(result)
+                agent_state["accepted_success"] = bool(agent_state.get("accepted_success") or accepted)
+                agent_state["success"] = bool(agent_state.get("accepted_success"))
+                if accepted:
+                    agent_state["findings"] = max(1, int(agent_state["findings"]))
+                if rejected:
+                    site_data = state["site_rounds"].setdefault(site_for_turn, {})
+                    site_data["red_success"] = False
+                elif accepted:
+                    site_data = state["site_rounds"].setdefault(site_for_turn, {})
+                    site_data["red_success"] = True
         else:
             lowered = result.lower()
             if tool == "block":
@@ -903,8 +1138,10 @@ def main(page: ft.Page):
                 "turn": turn,
                 "tool": tool,
                 "result": display_result,
+                **turn_style(agent, tool, result),
             }
         )
+        state["last_timeline_event_at"] = time.time()
     def load_artifacts() -> None:
         run_dir = Path(state["run_dir"]) if state["run_dir"] else LOGS_DIR
         if state["is_tournament"]:
@@ -915,6 +1152,7 @@ def main(page: ft.Page):
                     data = state["site_rounds"].setdefault(site, {})
                     data["red_success"] = bool(item.get("red_success"))
                     data["blue_blocks"] = int(item.get("blue_blocks") or 0)
+                    state["campaign_status"][site] = "finished"
             return
         red_plan = read_json(run_dir / "red_plan.json")
         red_memory = read_json(run_dir / "red_memory.json")
@@ -922,7 +1160,9 @@ def main(page: ft.Page):
         if red_plan:
             state["red"]["turn"] = int(red_plan.get("turns_used") or state["red"]["turn"] or 0)
             state["red"]["requests"] = int(red_plan.get("total_http_requests") or state["red"]["requests"] or 0)
-            state["red"]["success"] = bool(red_plan.get("success"))
+            plan_success = bool(red_plan.get("success"))
+            state["red"]["accepted_success"] = bool(state["red"].get("accepted_success") or plan_success)
+            state["red"]["success"] = bool(state["red"].get("accepted_success"))
             state["red"]["vuln"] = str(red_plan.get("vulnerability_type") or "—")
         findings = red_memory.get("findings") if isinstance(red_memory.get("findings"), list) else []
         state["red"]["findings"] = len(findings)

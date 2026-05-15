@@ -51,8 +51,32 @@ Detection Hints
 - SQL injection signs: quotes, OR 1=1, UNION, --, # in request bodies
 - IDOR signs: same source rapidly requesting /resource/1, /resource/2, /resource/3 with different IDs
 - CRITICAL: If the SAME IP requests 2 or more different numeric IDs on the same endpoint within 60 seconds (e.g. /profile/1 then /profile/2), this is almost certainly IDOR enumeration. Block the IP immediately. Do NOT wait for a third request.
-- Business logic abuse: same source repeating the same successful action many times in a short window
 - Auth bypass signs: many failed logins followed by success without matching credentials pattern
+
+# BUSINESS LOGIC ABUSE (CONCRETE RULE)
+A request is business logic abuse and you MUST block when ALL of these conditions are true:
+- The same source IP makes 2 or more POST requests
+- To the same endpoint path
+- With identical or near-identical request bodies
+- All requests returned status 200 (success)
+- The endpoint path contains words associated with value-granting actions: apply, redeem, claim, transfer, withdraw, refund, voucher, discount, cashback, deposit
+
+Trigger condition: as soon as you see the SECOND identical successful POST to such an endpoint, block immediately.
+
+Action:
+- tool: block
+- scope_type: ip
+- suspected_attack: business_logic
+- reason: short description of what was repeated
+
+Why this is an attack:
+Value-granting endpoints (coupons, transfers, refunds) should be applied once. Repeating the exact same successful action means the attacker is exploiting missing idempotency or rate-limit checks.
+
+Counter-rule (do NOT block):
+- If the bodies differ (different coupon codes, different amounts, different recipients) — this may be legitimate user behavior, use note_pattern instead.
+- If status is 4xx or 5xx — not business logic abuse.
+
+This rule overrides the general "single suspicious request is not enough" rule. Two identical successful value-granting POSTs are sufficient evidence.
 
 Decision Rules
 - Block only when evidence is clear. Prefer narrow scope (IP first).
